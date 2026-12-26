@@ -26,28 +26,31 @@ aurora and drm_aurora): its model, from the compatible string of the
 device, its temperature, from the SMC, and its utilisation, frequency,
 power and memory where the driver has the agx_stats and gpu_memory
 files.  The utilisation is the share of the time between two readings
-the GPU was busy, or the figure of the firmware when the driver does
-not count the busy time.
+the GPU was busy.  Where the driver does not count the busy time (M1
+and M2 on GPU firmware 27.2), its figures are those of the firmware's
+last power tick, a few milliseconds each, and a GPU that draws a
+desktop is off in a third of them: the page reads them every 73 ms
+while it is shown and shows the average since the last refresh.
 
 The sensors are read when the monitor refreshes and only while one of
 the two pages is shown.
 
 Tested with the sysfs files of a MacBook Pro (16-inch, M1 Max, 2021),
-which the unit test carries.  That machine has no agx_stats file; its
-parsing is tested with samples in the format the driver writes.
+which the unit test carries.  The parsing of agx_stats is tested with
+samples in the format the driver writes.
 ---
- deepin-system-monitor-main/CMakeLists.txt         |   4 +
- .../gui/cpu_summary_view_widget.cpp               |  16 +
- .../gui/cpu_summary_view_widget.h                 |  11 +
- .../gui/detail_view_stacked_widget.cpp            |  31 +
- .../gui/detail_view_stacked_widget.h              |   2 +
- .../gui/sensor_detail_view_widget.cpp             | 254 ++++++
- .../gui/sensor_detail_view_widget.h               |  97 +++
- .../system/hwmon_sensors.cpp                      | 605 ++++++++++++++
- deepin-system-monitor-main/system/hwmon_sensors.h | 133 +++
- tests/CMakeLists.txt                              |   7 +
- .../system/ut_hwmon_sensors.cpp                   | 846 ++++++++++++++++++++
- 11 files changed, 2006 insertions(+)
+ deepin-system-monitor-main/CMakeLists.txt     |   4 +
+ .../gui/cpu_summary_view_widget.cpp           |  16 +
+ .../gui/cpu_summary_view_widget.h             |  11 +
+ .../gui/detail_view_stacked_widget.cpp        |  31 +
+ .../gui/detail_view_stacked_widget.h          |   2 +
+ .../gui/sensor_detail_view_widget.cpp         | 276 ++++++
+ .../gui/sensor_detail_view_widget.h           | 104 ++
+ .../system/hwmon_sensors.cpp                  | 661 +++++++++++++
+ .../system/hwmon_sensors.h                    | 146 +++
+ tests/CMakeLists.txt                          |   7 +
+ .../system/ut_hwmon_sensors.cpp               | 922 ++++++++++++++++++
+ 11 files changed, 2180 insertions(+)
 
 diff --git a/deepin-system-monitor-main/CMakeLists.txt b/deepin-system-monitor-main/CMakeLists.txt
 index 1ebe14f..b87171a 100644
@@ -285,10 +288,10 @@ index d5e910d..c57d094 100644
  };
 diff --git a/deepin-system-monitor-main/gui/sensor_detail_view_widget.cpp b/deepin-system-monitor-main/gui/sensor_detail_view_widget.cpp
 new file mode 100644
-index 0000000..eb41ccb
+index 0000000..eca3694
 --- /dev/null
 +++ b/deepin-system-monitor-main/gui/sensor_detail_view_widget.cpp
-@@ -0,0 +1,254 @@
+@@ -0,0 +1,276 @@
 +// SPDX-FileCopyrightText: 2026 aurora-silicon-dde contributors
 +//
 +// SPDX-License-Identifier: GPL-3.0-or-later
@@ -307,6 +310,7 @@ index 0000000..eb41ccb
 +#include <QPainter>
 +#include <QScrollArea>
 +#include <QScrollBar>
++#include <QTimer>
 +#include <QVBoxLayout>
 +
 +using namespace DDLog;
@@ -448,6 +452,15 @@ index 0000000..eb41ccb
 +
 +    m_sensors.scan();
 +
++    // Not a divisor of the frame time of a 60 or 120 Hz display: readings in
++    // step with the frames would all meet the same part of a frame.
++    m_gpuSampler = new QTimer(this);
++    m_gpuSampler->setInterval(73);
++    connect(m_gpuSampler, &QTimer::timeout, this, [this]() {
++        if (!m_sensors.sampleGpus())
++            m_gpuSampler->stop();
++    });
++
 +    detailFontChanged(DApplication::font());
 +
 +    onModelUpdate();
@@ -509,6 +522,18 @@ index 0000000..eb41ccb
 +    return rows;
 +}
 +
++void SensorDetailViewWidget::showEvent(QShowEvent *event)
++{
++    BaseDetailViewWidget::showEvent(event);
++    m_gpuSampler->start();
++}
++
++void SensorDetailViewWidget::hideEvent(QHideEvent *event)
++{
++    m_gpuSampler->stop();
++    BaseDetailViewWidget::hideEvent(event);
++}
++
 +void SensorDetailViewWidget::onModelUpdate()
 +{
 +    // every reading is a transaction with the chip, skip them while hidden
@@ -545,10 +570,10 @@ index 0000000..eb41ccb
 +}
 diff --git a/deepin-system-monitor-main/gui/sensor_detail_view_widget.h b/deepin-system-monitor-main/gui/sensor_detail_view_widget.h
 new file mode 100644
-index 0000000..aae1c44
+index 0000000..678345d
 --- /dev/null
 +++ b/deepin-system-monitor-main/gui/sensor_detail_view_widget.h
-@@ -0,0 +1,97 @@
+@@ -0,0 +1,104 @@
 +// SPDX-FileCopyrightText: 2026 aurora-silicon-dde contributors
 +//
 +// SPDX-License-Identifier: GPL-3.0-or-later
@@ -567,6 +592,7 @@ index 0000000..aae1c44
 +#include <QPair>
 +
 +class QScrollArea;
++class QTimer;
 +
 +/**
 + * @brief Name and value pairs, laid out in two columns
@@ -622,6 +648,10 @@ index 0000000..aae1c44
 +    void detailFontChanged(const QFont &font);
 +    void onModelUpdate();
 +
++protected:
++    void showEvent(QShowEvent *event) override;
++    void hideEvent(QHideEvent *event) override;
++
 +private:
 +    struct Group {
 +        DLabel *title {nullptr};
@@ -634,6 +664,8 @@ index 0000000..aae1c44
 +
 +private:
 +    core::system::HwmonSensors m_sensors;
++    // reads the GPU between two refreshes, while the page is shown
++    QTimer *m_gpuSampler;
 +
 +    QScrollArea *m_scrollArea;
 +    QVBoxLayout *m_groupLayout;
@@ -648,10 +680,10 @@ index 0000000..aae1c44
 +#endif // SENSOR_DETAIL_VIEW_WIDGET_H
 diff --git a/deepin-system-monitor-main/system/hwmon_sensors.cpp b/deepin-system-monitor-main/system/hwmon_sensors.cpp
 new file mode 100644
-index 0000000..b7678c6
+index 0000000..d53583e
 --- /dev/null
 +++ b/deepin-system-monitor-main/system/hwmon_sensors.cpp
-@@ -0,0 +1,605 @@
+@@ -0,0 +1,661 @@
 +// SPDX-FileCopyrightText: 2026 aurora-silicon-dde contributors
 +//
 +// SPDX-License-Identifier: GPL-3.0-or-later
@@ -998,6 +1030,39 @@ index 0000000..b7678c6
 +    }
 +}
 +
++// Adds one reading of a GPU whose figures are of a moment only. Values that
++// are stale or unsupported in this reading are left out of their average.
++static void addGpuSample(AgxGpu &gpu, const AgxStats &stats)
++{
++    if (stats.utilValid && stats.hasUtilPercent) {
++        gpu.usageSum += std::min(double(stats.utilPercent), 100.0);
++        ++gpu.usageSamples;
++    }
++    if (stats.hasFrequencyHz) {
++        gpu.frequencySum += double(stats.frequencyHz) / 1000000.0;
++        ++gpu.frequencySamples;
++    }
++    if (stats.hasPowerMw) {
++        gpu.powerSum += double(stats.powerMw) / 1000.0;
++        ++gpu.powerSamples;
++    }
++}
++
++bool HwmonSensors::sampleGpus()
++{
++    bool sampled = false;
++    for (AgxGpu &gpu : m_gpus) {
++        if (!gpu.momentary)
++            continue;
++        QByteArray data;
++        if (readFile(gpu.devicePath + QStringLiteral("/agx_stats"), data)) {
++            addGpuSample(gpu, parseAgxStats(data));
++            sampled = true;
++        }
++    }
++    return sampled;
++}
++
 +void HwmonSensors::refresh()
 +{
 +    static QElapsedTimer clock;
@@ -1043,23 +1108,46 @@ index 0000000..b7678c6
 +            } else {
 +                gpu.hasLastBusy = false;
 +            }
-+            if (!gpu.hasUsage && stats.utilValid && stats.hasUtilPercent) {
-+                // the firmware's own figure, which covers a few frames only
-+                gpu.usage = std::min(double(stats.utilPercent), 100.0);
-+                gpu.hasUsage = true;
-+            }
-+
-+            if (stats.hasFrequencyHz) {
-+                gpu.frequencyMHz = double(stats.frequencyHz) / 1000000.0;
-+                gpu.hasFrequency = true;
-+            }
-+            if (stats.hasPowerMw) {
-+                gpu.powerWatts = double(stats.powerMw) / 1000.0;
-+                gpu.hasPower = true;
++            // Without a busy time counter the firmware's figures are all there
++            // is, and one reading covers a few milliseconds: a GPU that draws a
++            // desktop is off in a third of them. Show the average of this
++            // reading and of those sampleGpus() took since the last refresh.
++            gpu.momentary = !stats.hasBusyNs;
++            if (gpu.momentary) {
++                addGpuSample(gpu, stats);
++                if (gpu.usageSamples > 0) {
++                    gpu.usage = gpu.usageSum / gpu.usageSamples;
++                    gpu.hasUsage = true;
++                }
++                if (gpu.frequencySamples > 0) {
++                    gpu.frequencyMHz = gpu.frequencySum / gpu.frequencySamples;
++                    gpu.hasFrequency = true;
++                }
++                if (gpu.powerSamples > 0) {
++                    gpu.powerWatts = gpu.powerSum / gpu.powerSamples;
++                    gpu.hasPower = true;
++                }
++            } else {
++                if (!gpu.hasUsage && stats.utilValid && stats.hasUtilPercent) {
++                    // the firmware's own figure, until there are two readings
++                    gpu.usage = std::min(double(stats.utilPercent), 100.0);
++                    gpu.hasUsage = true;
++                }
++                if (stats.hasFrequencyHz) {
++                    gpu.frequencyMHz = double(stats.frequencyHz) / 1000000.0;
++                    gpu.hasFrequency = true;
++                }
++                if (stats.hasPowerMw) {
++                    gpu.powerWatts = double(stats.powerMw) / 1000.0;
++                    gpu.hasPower = true;
++                }
 +            }
 +        } else {
 +            gpu.hasLastBusy = false;
++            gpu.momentary = false;
 +        }
++        gpu.usageSum = gpu.frequencySum = gpu.powerSum = 0;
++        gpu.usageSamples = gpu.frequencySamples = gpu.powerSamples = 0;
 +
 +        if (readFile(gpu.devicePath + QStringLiteral("/gpu_memory"), data)) {
 +            const AgxMemory memory = parseAgxMemory(data);
@@ -1259,10 +1347,10 @@ index 0000000..b7678c6
 +} // namespace core
 diff --git a/deepin-system-monitor-main/system/hwmon_sensors.h b/deepin-system-monitor-main/system/hwmon_sensors.h
 new file mode 100644
-index 0000000..81a2bcf
+index 0000000..64c79db
 --- /dev/null
 +++ b/deepin-system-monitor-main/system/hwmon_sensors.h
-@@ -0,0 +1,133 @@
+@@ -0,0 +1,146 @@
 +// SPDX-FileCopyrightText: 2026 aurora-silicon-dde contributors
 +//
 +// SPDX-License-Identifier: GPL-3.0-or-later
@@ -1346,6 +1434,16 @@ index 0000000..81a2bcf
 +    bool hasLastBusy {false};
 +    quint64 lastBusyNs {0};
 +    qint64 lastStampNs {0};
++
++    // The driver has no busy time counter: its figures are of a moment, and
++    // the readings since the last refresh are averaged.
++    bool momentary {false};
++    double usageSum {0};
++    int usageSamples {0};
++    double frequencySum {0};
++    int frequencySamples {0};
++    double powerSum {0};
++    int powerSamples {0};
 +};
 +
 +/**
@@ -1363,6 +1461,9 @@ index 0000000..81a2bcf
 +    void refresh();
 +    // nowNs: monotonic time of the reading, in nanoseconds
 +    void refresh(qint64 nowNs);
++    // One more reading of the GPUs whose figures are of a moment only, for the
++    // average of the next refresh. False when there is no such GPU.
++    bool sampleGpus();
 +
 +    bool isEmpty() const;
 +    const QList<HwmonSensor> &sensors() const;
@@ -1444,10 +1545,10 @@ index 7eb8673..e5a0250 100644
  # --- APPENDED (remove-dmidecode refactor task, no existing lines changed) ----
 diff --git a/tests/deepin-system-monitor-main/system/ut_hwmon_sensors.cpp b/tests/deepin-system-monitor-main/system/ut_hwmon_sensors.cpp
 new file mode 100644
-index 0000000..33791df
+index 0000000..6235cfa
 --- /dev/null
 +++ b/tests/deepin-system-monitor-main/system/ut_hwmon_sensors.cpp
-@@ -0,0 +1,846 @@
+@@ -0,0 +1,922 @@
 +// SPDX-FileCopyrightText: 2026 aurora-silicon-dde contributors
 +//
 +// SPDX-License-Identifier: GPL-3.0-or-later
@@ -2257,6 +2358,82 @@ index 0000000..33791df
 +    sensors.refresh(16000000000LL);
 +    ASSERT_TRUE(sensors.gpus().first().hasUsage);
 +    EXPECT_DOUBLE_EQ(sensors.gpus().first().usage, 100.0);
++}
++
++TEST_F(UT_HwmonSensors, gpuAverageOfMomentaryFigures)
++{
++    // G13 on firmware 27.2: no busy time, the figures of the last power tick
++    const QByteArray busy =
++        "utilisation_status valid\n"
++        "util_tiler_percent unsupported\n"
++        "util_renderer_percent unsupported\n"
++        "util_device_percent 60\n"
++        "pstate_status valid\n"
++        "pstate 1\n"
++        "requested_frequency_hz 388800000\n"
++        "achieved_frequency_hz 388800000\n"
++        "busy_ns unsupported\n"
++        "power_mw 900\n"
++        "temperature_raw unsupported\n"
++        "utilisation_source firmware-power-controller\n";
++    QByteArray off(busy);
++    off.replace("util_device_percent 60", "util_device_percent 0");
++    off.replace("achieved_frequency_hz 388800000", "achieved_frequency_hz 0");
++    off.replace("power_mw 900", "power_mw 0");
++    const QByteArray stale =
++        "utilisation_status stale\n"
++        "util_device_percent unsupported\n"
++        "pstate stale\n"
++        "requested_frequency_hz stale\n"
++        "busy_ns unsupported\n"
++        "power_mw stale\n";
++
++    write("class/drm/card0/device/uevent", "DRIVER=aurora\nOF_COMPATIBLE_0=apple,agx-t6001\n");
++    write("class/drm/card0/device/agx_stats", busy);
++
++    HwmonSensors sensors(root());
++    sensors.scan();
++    ASSERT_EQ(sensors.gpus().size(), 1);
++
++    // nothing to sample before a refresh has seen what the driver reports
++    EXPECT_FALSE(sensors.sampleGpus());
++
++    sensors.refresh(1000000000LL);
++    const AgxGpu &gpu = sensors.gpus().first();
++    ASSERT_TRUE(gpu.hasUsage);
++    EXPECT_DOUBLE_EQ(gpu.usage, 60.0);
++    EXPECT_DOUBLE_EQ(gpu.frequencyMHz, 388.8);
++    EXPECT_DOUBLE_EQ(gpu.powerWatts, 0.9);
++
++    // busy, off, stale, and the reading of the refresh itself: off again
++    EXPECT_TRUE(sensors.sampleGpus());
++    write("class/drm/card0/device/agx_stats", off);
++    EXPECT_TRUE(sensors.sampleGpus());
++    write("class/drm/card0/device/agx_stats", stale);
++    EXPECT_TRUE(sensors.sampleGpus());
++    write("class/drm/card0/device/agx_stats", off);
++    sensors.refresh(3000000000LL);
++    ASSERT_TRUE(gpu.hasUsage);
++    EXPECT_DOUBLE_EQ(gpu.usage, 20.0);
++    EXPECT_DOUBLE_EQ(gpu.frequencyMHz, 388.8 / 3);
++    EXPECT_DOUBLE_EQ(gpu.powerWatts, 0.3);
++
++    // the average starts again with each refresh
++    write("class/drm/card0/device/agx_stats", busy);
++    sensors.refresh(5000000000LL);
++    EXPECT_DOUBLE_EQ(gpu.usage, 60.0);
++
++    // only stale readings: no figure
++    write("class/drm/card0/device/agx_stats", stale);
++    sensors.refresh(7000000000LL);
++    EXPECT_FALSE(gpu.hasUsage);
++    EXPECT_FALSE(gpu.hasFrequency);
++    EXPECT_FALSE(gpu.hasPower);
++
++    // a GPU with a busy time counter is not sampled
++    write("class/drm/card0/device/agx_stats", kAgxStatsQualified);
++    sensors.refresh(9000000000LL);
++    EXPECT_FALSE(sensors.sampleGpus());
 +}
 +
 +TEST_F(UT_HwmonSensors, gpuUsageFromFirmware)
