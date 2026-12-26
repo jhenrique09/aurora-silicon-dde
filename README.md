@@ -1,29 +1,50 @@
+<p align="center">
+  <a href="https://copr.fedorainfracloud.org/coprs/jhenrique09/aurora-silicon-dde/"><img alt="Copr: treeland build" src="https://copr.fedorainfracloud.org/coprs/jhenrique09/aurora-silicon-dde/package/treeland/status_image/last_build.png"></a>
+  <a href="LICENSE"><img alt="License: GPL-3.0" src="https://img.shields.io/badge/license-GPL--3.0-blue"></a>
+  <img alt="Platform: Apple Silicon" src="https://img.shields.io/badge/platform-Apple%20Silicon-black?logo=apple">
+  <img alt="Fedora 45, aarch64" src="https://img.shields.io/badge/Fedora-45%20aarch64-51a2da?logo=fedora">
+</p>
+
+<p align="center">
+  <a href="#install">Install</a> ·
+  <a href="#what-works">What works</a> ·
+  <a href="#packages">Packages</a> ·
+  <a href="docs/README.md">Documentation</a> ·
+  <a href="CONTRIBUTING.md">Contributing</a> ·
+  <a href="SUPPORT.md">Help</a>
+</p>
+
 # Aurora Silicon DDE
 
-The Deepin Desktop Environment (DDE), with the Treeland compositor, on Apple
-Silicon Macs running the [Aurora Fedora Remix](https://github.com/aurora-silicon).
+The **Deepin Desktop Environment** (DDE), with the Treeland compositor, on
+Apple Silicon Macs running the [Aurora Fedora Remix](https://github.com/aurora-silicon):
+the fixes DDE needs on this hardware, and the packages that tie it to Aurora,
+ready to install from a Copr.
 
-Two projects do the heavy lifting:
+> [!WARNING]
+> **One machine.** Everything here was developed and tested on a single
+> MacBook Pro 16-inch with an M1 Max, on Fedora 45, as of 26 December 2026.
+> It is the desktop in daily use there. Nothing was tried on another Mac, and
+> two steps of the install guides, removing KDE and the clean install, have
+> not been run on hardware yet. This is a personal project: it is not part
+> of, nor endorsed by, Aurora, Fedora Remix DDE, Deepin or Apple.
+
+Two projects do the heavy lifting, and this one is the thin layer between
+them:
 
 | Layer | Who maintains it | What it provides |
-|---|---|---|
+| --- | --- | --- |
 | Apple hardware | [aurora-silicon](https://github.com/aurora-silicon) | Kernel, Mesa, firmware, audio, installer, package repository |
 | DDE on Fedora | [Fedora Remix DDE](https://github.com/Fedora-Remix-DDE) (Copr `mozixun/Fedora-DDE-Remix`) | About a hundred DDE packages, built for aarch64 |
-| The difference | this repository | Fixes to DDE for this hardware, and the packages that glue the two together |
+| The difference | this repository (Copr [`jhenrique09/aurora-silicon-dde`](https://copr.fedorainfracloud.org/coprs/jhenrique09/aurora-silicon-dde/)) | Fixes to DDE for this hardware, and the packages that glue the two together |
 
 Aurora integrates the hardware with KDE Plasma and GNOME. This repository
-does the same work for DDE. It is a thin layer: it carries only the packages
-that had to change and a few new ones, and takes everything else from the two
-repositories above.
+does the same work for DDE. It carries only the packages that had to change
+and a few new ones, and takes everything else from the two projects above.
 
-This is a personal project. It is not part of, nor endorsed by, Aurora,
-Fedora Remix DDE or Deepin.
+## What works
 
-## Status
-
-Everything here was developed and tested on one machine: a MacBook Pro with
-an M1 Max, Fedora 45, the Treeland session. Nothing was tried on another Mac,
-and nothing was built for x86_64.
+On the test machine, in the Treeland session:
 
 | Area | State on that machine |
 |---|---|
@@ -41,8 +62,47 @@ and nothing was built for x86_64.
 | Force Touch trackpad settings | Packages installed. This Mac has a trackpad the settings do not apply to, so the page stays hidden and only that was checked |
 | Camera in Firefox | Fixed by the rebuilt `aurora-camera-denoise`, which is installed |
 
-There is no installer image and no package repository yet. See
-[docs/install.md](docs/install.md) for what installing it takes today.
+What does not, yet:
+
+- **There is no installer image.** DDE goes on top of an Aurora image, by
+  hand, as the guides below describe.
+- **The login screen takes the password only.** The fingerprint works from
+  the lock screen on.
+- **The ambient white point has no switch in the Control Center.** It is
+  turned on and off from the command line.
+- **GPU usage is missing from the System Monitor**, because the kernel driver
+  does not report it for this GPU firmware.
+- **Recorded video stutters a little.** The screen recorder encodes in
+  software; the cause was not looked into.
+- **The Force Touch settings were not exercised.** The test Mac has a
+  trackpad they do not apply to, so only the hidden page was checked.
+
+## Install
+
+You need an Apple Silicon Mac with Aurora Fedora Remix 45. The packages come
+built from two Coprs, so there is nothing to compile:
+
+```bash
+sudo dnf copr enable mozixun/Fedora-DDE-Remix        # DDE for Fedora
+sudo dnf copr enable jhenrique09/aurora-silicon-dde  # this project
+
+sudo dnf install dde-desktop-comps
+sudo dnf group install dde-desktop
+sudo dnf install aurora-dde-platform aurora-dde-whitepoint
+```
+
+That is the middle of the install, not all of it. Pick the guide for where
+you start from; each one has the steps before and after, what to check, and
+the way back:
+
+| Guide | Start from | Tried on a Mac |
+| --- | --- | --- |
+| [Install over the KDE image, then remove KDE](docs/INSTALL_OVER_KDE.md) | An installed Aurora with KDE Plasma. DDE goes in next to it, and Plasma comes out once DDE works | Yes, up to the removal of KDE, which was only simulated |
+| [Clean install on the Fedora minimal profile](docs/INSTALL_MINIMAL.md) | The Aurora installer, profile Fedora minimal: no desktop at all | No. The packages were installed in a container |
+
+[docs/GETTING_STARTED.md](docs/GETTING_STARTED.md) covers what both share:
+how the three repositories fit together, the first login, Touch ID, updates,
+what to do when the desktop does not come up, and how to remove it all.
 
 ## Packages
 
@@ -66,7 +126,7 @@ The patches are described in the README of each package.
 | Package | Release | What it fixes | Sent upstream |
 |---|---|---|---|
 | [treeland](packages/treeland/README.md) | `0.12.6-4.20261226gitd8e57fe.aurora9` | Brightness of the internal panel (backlight, no gamma LUT), perceptual brightness curve, square corners on popups shown again, Info key, lines around the cursor on a second output, night light through the CRTC color matrix, fingerprint on the lock screen, notch switch in a running session, ambient white point | Part of the brightness fix: [linuxdeepin/treeland#1919](https://github.com/linuxdeepin/treeland/pull/1919). Mode lists: [#1920](https://github.com/linuxdeepin/treeland/pull/1920) |
-| [dde-wlroots](packages/dde-wlroots/README.md) | `0.20.2-16.20261225git48a2276.aurora3` | CRTC color matrix, Vulkan renderer when the display device has no render node, mode lists that change at run time | Mode lists: [Fedora-Remix-DDE/dde-wlroots-enhanced#1](https://github.com/Fedora-Remix-DDE/dde-wlroots-enhanced/pull/1), [linuxdeepin/dde-wlroots#14](https://github.com/linuxdeepin/dde-wlroots/pull/14). Three patches are backports of wlroots commits |
+| [dde-wlroots](packages/dde-wlroots/README.md) | `0.20.2-16.20261225git48a2276.aurora3` | CRTC color matrix, Vulkan renderer when the display device has no render node, mode lists that change at run time | Mode lists: [Fedora-Remix-DDE/dde-wlroots-enhanced#1](https://github.com/Fedora-Remix-DDE/dde-wlroots-enhanced/pull/1), [linuxdeepin/dde-wlroots#14](https://github.com/linuxdeepin/dde-wlroots/pull/14). Vulkan renderer: [linuxdeepin/dde-wlroots#15](https://github.com/linuxdeepin/dde-wlroots/pull/15). Three patches are backports of wlroots commits |
 | [ddm](packages/ddm/README.md) | `0.5.0-20.aurora1` | Fingerprint or password on the Treeland lock screen | Not yet |
 | [dde-control-center](packages/dde-control-center/README.md) | `6.3.2-2.aurora9` | Main Screen selector, Identify labels, readable monitor names, fingerprint enrollment on Treeland | [linuxdeepin/dde-control-center#3802](https://github.com/linuxdeepin/dde-control-center/pull/3802), [#3803](https://github.com/linuxdeepin/dde-control-center/pull/3803) |
 | [dde-daemon](packages/dde-daemon/README.md) | `6.3.2-1.aurora5` | Speakers and internal microphone behind a PipeWire filter chain | First patch: [linuxdeepin/dde-daemon#1368](https://github.com/linuxdeepin/dde-daemon/pull/1368) |
@@ -115,20 +175,50 @@ only install on a system with the Aurora repository.
 
 ## Building
 
-The specs are written for [Copr](https://copr.fedorainfracloud.org), the way
-the Remix builds its own: `copr-cli build <project> <URL of the spec>`. The
-Copr downloads every `Source` and `Patch` from the URL in the spec.
-
+Nobody needs to build anything to install: the Copr above has every package.
+To build your own, the specs are written for [Copr](https://copr.fedorainfracloud.org),
+the way the Remix builds its own, and
 [`scripts/copr-build-all.sh`](scripts/copr-build-all.sh) creates a project in
-your Copr account and submits all the packages in dependency order:
+your account and submits all the packages in dependency order.
+[docs/BUILDING.md](docs/BUILDING.md) has the details.
 
-- `treeland` needs the `ddm` and `dde-wlroots` of this repository in the
-  buildroot, so those two are built first.
-- `aurora-dde-trackpad-dcc` builds against `dde-control-center`.
+```bash
+scripts/copr-build-all.sh    # needs podman and a Copr API token
+tools/check.py               # the checks every change must pass
+```
 
-The script has not been run against the Copr yet. Every package was built
-for Fedora 45 on aarch64 from these same files with `rpmbuild` in a
-container, and those builds are the ones in use.
+## Repository
+
+| Path | Contents |
+| --- | --- |
+| `packages/<name>/` | One directory per package: the spec, the patches and the other files the spec names, and a README that explains each patch |
+| `scripts/copr-build-all.sh` | Creates a Copr project and submits every package, in dependency order |
+| `tools/check.py` | The checks every change must pass: each spec and its files agree, and the patches are well formed |
+| `docs/` | The install guides, getting started, and how to build |
+| `.github/` | The issue and pull request templates |
+
+## Documentation
+
+[`docs/README.md`](docs/README.md) is the index. The shortest path through it:
+
+- [Getting started](docs/GETTING_STARTED.md): the repositories, the first
+  login, Touch ID, updates, problems, removal.
+- [Install over the KDE image](docs/INSTALL_OVER_KDE.md) and
+  [clean install on Fedora minimal](docs/INSTALL_MINIMAL.md): the two ways in.
+- [Building](docs/BUILDING.md): the specs, the Copr, and a local build.
+- The README of each package, linked from the tables above: what every patch
+  does and why.
+
+## Community
+
+- **Questions and problems**: [issues](https://github.com/jhenrique09/aurora-silicon-dde/issues/new/choose).
+  [SUPPORT.md](SUPPORT.md) says which problem belongs here and which belongs
+  to Aurora, the Remix or Deepin.
+- **Code**: [CONTRIBUTING.md](CONTRIBUTING.md) explains the layout of a
+  package, the checks, and how a pull request is reviewed.
+- **Security problems**: privately, as [SECURITY.md](SECURITY.md) says.
+
+Everyone taking part follows the [code of conduct](CODE_OF_CONDUCT.md).
 
 ## License
 
@@ -136,4 +226,5 @@ The specs derive from
 [Fedora-Remix-DDE/Deepin-Desktop-Environment](https://github.com/Fedora-Remix-DDE/Deepin-Desktop-Environment)
 and are under the same license, GPL-3.0; see [LICENSE](LICENSE). Each patch
 is under the license of the project it changes. Each new package states its
-own license in its directory and in its spec.
+own license in its directory and in its spec. The project comes with no
+warranty.
