@@ -1,0 +1,19 @@
+{
+    "magic": "dsg.config.meta",
+    "version": "1.0",
+    "contents": {
+        "modulePaths": {
+            "value": [
+                "root/device/MouseAndTouchpad/Touchpad/AuroraTrackpadClick",
+                "root/device/MouseAndTouchpad/Touchpad/AuroraTrackpadClickGroup",
+                "root/device/MouseAndTouchpad/Touchpad/AuroraTrackpadClickGroup/ClickLevel",
+                "root/device/MouseAndTouchpad/Touchpad/AuroraTrackpadClickGroup/ForceClick"
+            ],
+            "flags": [],
+            "name": "Module paths",
+            "description": "DccObject paths of this plugin whose visible/disable configuration the Control Center initializes at startup.",
+            "permissions": "readonly",
+            "visibility": "private"
+        }
+    }
+}

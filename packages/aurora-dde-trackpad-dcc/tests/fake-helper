@@ -1,0 +1,88 @@
+#!/usr/bin/python3 -I
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Stand-in for aurora-trackpad-click, with the same command line, output and
+exit statuses. The trackpad is a directory named by FAKE_TRACKPAD:
+
+  mode        host | firmware | nopad | garbage | hang
+  level       light | medium | firm
+  live saved  none | info | f13
+  force       ok, or the reason the Force Click key cannot be read
+  fail        present: changes are accepted but fail, as on a readback error
+  root        present: changes need root, which only fake-pkexec grants
+  log         every invocation, one per line ("-" when there are no arguments)
+"""
+
+import os
+from pathlib import Path
+import sys
+import time
+
+LEVELS = ('light', 'medium', 'firm')
+KEYS = ('none', 'info', 'f13')
+ROOT = Path(os.environ['FAKE_TRACKPAD'])
+
+
+def get(name, default=''):
+    try:
+        return (ROOT / name).read_text().strip()
+    except FileNotFoundError:
+        return default
+
+
+def current():
+    mode = get('mode', 'host')
+    if mode == 'firmware':
+        raise OSError('Firmware controls clicks')
+    if mode == 'nopad':
+        raise OSError('No host-controlled Force Touch trackpad')
+    if mode == 'hang':
+        time.sleep(60)
+    if mode == 'garbage':
+        return 'loud'
+    return get('level', 'medium')
+
+
+def force():
+    current()
+    reason = get('force', 'ok')
+    if reason != 'ok':
+        raise OSError(reason)
+    return get('live', 'none'), get('saved', 'none')
+
+
+def change(command):
+    if command not in LEVELS and command not in {'force-' + key for key in KEYS}:
+        raise ValueError('Invalid trackpad setting')
+    if (ROOT / 'root').exists() and os.environ.get('FAKE_TRACKPAD_ROOT') != '1':
+        raise PermissionError(13, 'Permission denied')
+    if command in LEVELS:
+        current()
+        if (ROOT / 'fail').exists():
+            raise OSError('Click level readback failed')
+        (ROOT / 'level').write_text(command + '\n')
+    else:
+        force()
+        if (ROOT / 'fail').exists():
+            raise OSError('Read-only file system')
+        # Like the real one: only the saved key changes.
+        (ROOT / 'saved').write_text(command[6:] + '\n')
+
+
+def main(args):
+    with open(ROOT / 'log', 'a') as log:
+        log.write((' '.join(args) or '-') + '\n')
+    if not args:
+        print(current())
+    elif args == ['--force']:
+        print(*force())
+    elif len(args) == 1:
+        change(args[0])
+    else:
+        raise ValueError('Expected one setting')
+
+
+if __name__ == '__main__':
+    try:
+        main(sys.argv[1:])
+    except (OSError, ValueError) as exc:
+        sys.exit(str(exc))

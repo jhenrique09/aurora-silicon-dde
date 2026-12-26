@@ -1,0 +1,26 @@
+#!/bin/bash
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Stand-in for pkexec. $FAKE_TRACKPAD/polkit holds the decision:
+#   allow (default)  run the command "as root"
+#   deny             not authorized: status 127, like pkexec
+#   dismiss          authentication dialog dismissed: status 126
+# Every invocation is appended to $FAKE_TRACKPAD/pkexec-log.
+echo "$*" >> "$FAKE_TRACKPAD/pkexec-log"
+decision=allow
+[ -r "$FAKE_TRACKPAD/polkit" ] && decision=$(<"$FAKE_TRACKPAD/polkit")
+case "$decision" in
+deny)
+    echo "Error executing command as another user: Not authorized" >&2
+    exit 127
+    ;;
+dismiss)
+    echo "Error executing command as another user: Request dismissed" >&2
+    exit 126
+    ;;
+esac
+if [ "$1" != --disable-internal-agent ]; then
+    echo "fake-pkexec: expected --disable-internal-agent" >&2
+    exit 2
+fi
+shift
+FAKE_TRACKPAD_ROOT=1 exec "$@"
