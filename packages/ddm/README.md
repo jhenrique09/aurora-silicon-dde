@@ -6,7 +6,7 @@ and how to build them.
 
 ## Aurora Silicon DDE changes
 
-Packaged as `ddm 0.5.0-20.aurora1`. Unlocks a locked Treeland session with a fingerprint or the password. Adds the `ddm-fingerprint` PAM service. The login screen keeps asking for the password only.
+Packaged as `ddm 0.5.0-20.aurora2`. Unlocks a locked Treeland session with a fingerprint or the password. Adds the `ddm-fingerprint` PAM service. The login screen keeps asking for the password only.
 
 ### Patch100: [`aurora-0001-lockscreen-unlock-a-locked-session-with-a-fingerprint.patch`](aurora-0001-lockscreen-unlock-a-locked-session-with-a-fingerprint.patch)
 

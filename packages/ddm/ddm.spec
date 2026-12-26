@@ -1,6 +1,6 @@
 Name:           ddm
 Version:        0.5.0
-Release:        20%{?dist}.aurora1
+Release:        20%{?dist}.aurora2
 Summary:        Deepin Display Manager
 License:        GPL-2.0-or-later
 URL:            https://github.com/linuxdeepin/ddm
@@ -105,6 +105,13 @@ install -Dm644 %{SOURCE100} %{buildroot}%{_sysconfdir}/pam.d/ddm-fingerprint
 %{_libdir}/cmake/DDM/
 
 %changelog
+* Sat Dec 26 2026 aurora-silicon-dde <noreply@invalid> - 0.5.0-20.aurora2
+- Fingerprint unlock: a conversation counts towards the limit of three from
+  the first touch the reader rejects, however it ends.  Before, only a
+  conversation that ended with three rejected fingers counted, so two fingers
+  could be tried in every conversation that was then left to time out or was
+  cancelled by a suspend, without ever reaching the limit.
+
 * Fri Dec 25 2026 aurora-silicon-dde <noreply@invalid> - 0.5.0-20.aurora1
 - Unlock a locked Treeland session with a fingerprint or the password.  The
   greeter asks for a fingerprint conversation for the owner of the locked
