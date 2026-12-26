@@ -1,6 +1,6 @@
 Name:           dde-control-center
 Version:        6.3.2
-Release:        2%{?dist}.aurora9
+Release:        2%{?dist}.aurora10
 Summary:        Control center for the Deepin desktop environment
 License:        GPL-3.0-or-later
 URL:            https://github.com/linuxdeepin/dde-control-center
@@ -29,6 +29,10 @@ Patch107:       https://raw.githubusercontent.com/jhenrique09/aurora-silicon-dde
 Patch108:       https://raw.githubusercontent.com/jhenrique09/aurora-silicon-dde/refs/heads/main/packages/dde-control-center/aurora-0009-authentication-accept-the-default-names-when-renaming.patch
 # aurora: Touch ID holds three fingerprints, not ten (needs dde-fprintd-bridge 0.4.0)
 Patch109:       https://raw.githubusercontent.com/jhenrique09/aurora-silicon-dde/refs/heads/main/packages/dde-control-center/aurora-0010-authentication-respect-how-many-fingerprints-fit.patch
+# aurora: the About page shows the name, edition, logo and site of a remix, from os-release
+Patch110:       https://raw.githubusercontent.com/jhenrique09/aurora-silicon-dde/refs/heads/main/packages/dde-control-center/aurora-0011-systeminfo-show-the-name-logo-and-site-of-a-fedora-remix.patch
+# aurora: the About page says "Treeland (Wayland)" in a Treeland session
+Patch111:       https://raw.githubusercontent.com/jhenrique09/aurora-silicon-dde/refs/heads/main/packages/dde-control-center/aurora-0012-systeminfo-name-treeland-as-the-graphics-platform.patch
 
 BuildRequires:  cmake
 BuildRequires:  gcc-c++

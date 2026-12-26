@@ -1,0 +1,31 @@
+From: aurora-silicon-dde <noreply@invalid>
+Date: Sat, 26 Dec 2026 17:10:00 -0300
+Subject: [PATCH] systeminfo: name Treeland as the graphics platform
+
+The "Graphics Platform" row of the "About This PC" page says "Wayland"
+in a Treeland session.  That is the protocol, and several translations
+label the row as the display server, which on Wayland is the compositor.
+
+Show "Treeland (Wayland)" when the session says the compositor is
+Treeland, through DDE_CURRENT_COMPOSITOR, the variable the display
+module already reads for the same question.  X11 and other Wayland
+compositors are shown as before.
+---
+ src/plugin-systeminfo/operation/systeminfowork.cpp | 4 ++++
+ 1 file changed, 4 insertions(+)
+
+diff --git a/src/plugin-systeminfo/operation/systeminfowork.cpp b/src/plugin-systeminfo/operation/systeminfowork.cpp
+index b039785..5d93e2a 100644
+--- a/src/plugin-systeminfo/operation/systeminfowork.cpp
++++ b/src/plugin-systeminfo/operation/systeminfowork.cpp
+@@ -271,6 +271,10 @@ void SystemInfoWork::activate()
+         platformname = "X11";
+     } else if (platformname.contains("wayland")) {
+         platformname = "Wayland";
++        // Several translations call this row the display server, which on
++        // Wayland is the compositor.  Name it when it is Treeland.
++        if (qgetenv("DDE_CURRENT_COMPOSITOR").compare("TreeLand", Qt::CaseInsensitive) == 0)
++            platformname = "Treeland (Wayland)";
+     }
+     m_model->setGraphicsPlatform(platformname);
+ 

@@ -6,7 +6,7 @@ and how to build them.
 
 ## Aurora Silicon DDE changes
 
-Packaged as `dde-control-center 6.3.2-2.aurora9`. Display page: the Main Screen selector, the Identify labels and readable monitor names. Accounts page: fingerprint enrollment in a Treeland session.
+Packaged as `dde-control-center 6.3.2-2.aurora10`. Display page: the Main Screen selector, the Identify labels and readable monitor names. Accounts page: fingerprint enrollment in a Treeland session. About page: the name, edition, logo and site that a remix of Fedora has in `os-release`, and Treeland as the graphics platform.
 
 The fingerprint page talks to [`dde-fprintd-bridge`](../dde-fprintd-bridge/README.md); without it the page stays hidden.
 
@@ -105,3 +105,21 @@ Arabic, could be typed at all.
 The list always offers ten fingerprints, one per finger, but some readers
 hold fewer: Touch ID takes three.  The next one was offered, went through
 authorization and ended in a generic "Scan failed".
+
+### Patch110: [`aurora-0011-systeminfo-show-the-name-logo-and-site-of-a-fedora-remix.patch`](aurora-0011-systeminfo-show-the-name-logo-and-site-of-a-fedora-remix.patch)
+
+**systeminfo: show the name, logo and site of a Fedora remix**
+
+On Fedora the "About This PC" page shows fixed strings and a fixed logo:
+"Fedora", "Fedora Remix DDE" and the Fedora Remix logo.  A remix that
+carries this desktop has a name, an edition, a logo and a site of its
+own in os-release(5), and none of them reaches the page.  The About
+page of KDE shows all four from there.
+
+### Patch111: [`aurora-0012-systeminfo-name-treeland-as-the-graphics-platform.patch`](aurora-0012-systeminfo-name-treeland-as-the-graphics-platform.patch)
+
+**systeminfo: name Treeland as the graphics platform**
+
+The "Graphics Platform" row of the "About This PC" page says "Wayland"
+in a Treeland session.  That is the protocol, and several translations
+label the row as the display server, which on Wayland is the compositor.
