@@ -10,7 +10,7 @@ Two binary packages come out of one spec:
 | Package | Purpose |
 | --- | --- |
 | `aurora-dde-platform` | Login drop-ins, default shortcuts, power button default |
-| `aurora-dde-platform-vulkan` | Opt-in: lets Treeland use its Vulkan renderer |
+| `aurora-dde-platform-vulkan` | Opt-in, and no longer needed with the `treeland` of this project: lets a Treeland built against another wlroots use its Vulkan renderer |
 
 ## Files
 
@@ -89,6 +89,13 @@ not group-owned by `video` yet. It does nothing in image builds or after a
 normal boot.
 
 ### Vulkan (`aurora-dde-platform-vulkan`)
+
+**Not needed with the packages of this project.** The `dde-wlroots` built
+here, from release `.aurora2` on, carries the wlroots change that pairs the
+display controller with the GPU, and `treeland` links it statically. Treeland
+then creates its Vulkan renderer by itself; that is how the test machine runs,
+without this subpackage. What follows applies to a Treeland built against a
+wlroots without that change, such as the one of the Remix.
 
 | Source | Installed as | What it does |
 | --- | --- | --- |
