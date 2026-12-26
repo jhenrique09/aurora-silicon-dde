@@ -1,0 +1,28 @@
+#%PAM-1.0
+
+# Fingerprint conversation of the Treeland lock screen.
+#
+# ddm runs this stack next to the password conversation of the "ddm" service,
+# only for the owner of a session that is already open, and unlocks the
+# session when either of them succeeds. The login screen never uses it.
+#
+# A success of the auth stack unlocks the screen. Keep it free of anything
+# that can succeed without a fingerprint: pam_permit, pam_succeed_if,
+# pam_selinux_permit, pam_unix. The conversation is not interactive, so a
+# module that prompts fails.
+#
+# fingerprint-auth is the authselect stack that the KDE and GNOME lock screens
+# use as well. Without the with-fingerprint feature it reports that
+# fingerprint authentication is unavailable, and the lock screen quietly
+# keeps asking for the password only.
+#
+# To turn fingerprint unlock off, replace the auth line with:
+#   auth        required    pam_deny.so
+auth        substack    fingerprint-auth
+
+account     required    pam_nologin.so
+account     include     fingerprint-auth
+
+# Nothing opens a session or changes a password through this service.
+password    required    pam_deny.so
+session     required    pam_deny.so

@@ -1,0 +1,1308 @@
+From: aurora-silicon-dde <noreply@invalid>
+Date: Fri, 25 Dec 2026 23:57:24 -0300
+Subject: [PATCH] lockscreen: unlock a locked session with a fingerprint
+
+The lock screen of Treeland sends the user and the password to ddm, which
+checks them on the "ddm" PAM service. PAM runs one conversation at a time,
+so a reader in that stack would make the password wait for the finger, and
+Auth::authenticate() blocks the daemon until PAM answers.
+
+Run a second, non-interactive conversation next to the password one, the
+way kscreenlocker does:
+
+- Two greeter messages, StartFingerprint(user) and StopFingerprint, and
+  one daemon message, FingerprintStatus(user, state, text). The daemon
+  advertises them with the new Capability::FingerprintUnlock bit. An
+  older daemon cannot frame the payload of an unknown message, so a
+  greeter must not send them without the bit.
+- "ddm-helper --fingerprint <fd> <user>" runs pam_authenticate() and
+  pam_acct_mgmt() on the "ddm-fingerprint" service. It never answers a
+  prompt, never opens a session, and reports the result on the socket and
+  in its exit status.
+- FingerprintAuth follows that helper from the event loop. A match needs
+  the result frame and a normal exit with status 0.
+- Display starts a conversation only for a user with an opened session,
+  so the first login always takes the password. On a match it does what
+  a correct password does: UnlockSession and activateSession for that
+  user's session.
+
+The conversation is cancelled, by killing the helper, when a password is
+accepted, when the greeter asks or disconnects, when the session ends and
+when the system goes to sleep. Three conversations that end with a
+rejected finger leave only the password until the user authenticates
+again, and the helper is started at most six times a minute.
+
+Every failure is reported as a state of FingerprintStatus and never as
+LoginFailed, so the password prompt is not disturbed.
+---
+ src/common/CMakeLists.txt        |   1 +
+ src/common/FingerprintProtocol.h |  41 ++++++
+ src/common/Messages.h            |  25 +++-
+ src/daemon/CMakeLists.txt        |   1 +
+ src/daemon/Display.cpp           | 226 ++++++++++++++++++++++++++++-
+ src/daemon/Display.h             |  55 +++++++
+ src/daemon/FingerprintAuth.cpp   | 305 +++++++++++++++++++++++++++++++++++++++
+ src/daemon/FingerprintAuth.h     |  96 ++++++++++++
+ src/daemon/SocketServer.cpp      |  35 ++++-
+ src/daemon/SocketServer.h        |   4 +
+ src/helper/CMakeLists.txt        |   1 +
+ src/helper/FingerprintHelper.cpp | 179 +++++++++++++++++++++++
+ src/helper/FingerprintHelper.h   |  22 +++
+ src/helper/HelperApp.cpp         |   7 +
+ 14 files changed, 988 insertions(+), 10 deletions(-)
+
+diff --git a/src/common/CMakeLists.txt b/src/common/CMakeLists.txt
+index 0792d44..456d077 100644
+--- a/src/common/CMakeLists.txt
++++ b/src/common/CMakeLists.txt
+@@ -8,6 +8,7 @@ set(PUBLIC_HEADERS
+ )
+ 
+ set(INTERNAL_HEADERS
++    ${CMAKE_SOURCE_DIR}/src/common/FingerprintProtocol.h
+     ${CMAKE_SOURCE_DIR}/src/common/SignalHandler.h
+     ${CMAKE_SOURCE_DIR}/src/common/XAuth.h
+     ${CMAKE_BINARY_DIR}/src/common/Constants.h
+diff --git a/src/common/FingerprintProtocol.h b/src/common/FingerprintProtocol.h
+new file mode 100644
+index 0000000..e2a8072
+--- /dev/null
++++ b/src/common/FingerprintProtocol.h
+@@ -0,0 +1,41 @@
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#ifndef DDM_FINGERPRINTPROTOCOL_H
++#define DDM_FINGERPRINTPROTOCOL_H
++
++#include <QtGlobal>
++
++namespace DDM {
++    /**
++     * Protocol between the daemon and "ddm-helper --fingerprint <fd> <user>".
++     *
++     * The helper only writes. Frames use the layout of the session helper
++     * protocol: [quint32 length][quint32 opcode][payload], big-endian, where
++     * length counts the opcode and the payload.
++     */
++    namespace FingerprintProtocol {
++        /** PAM service of the fingerprint conversation. */
++        constexpr const char *kPamService = "ddm-fingerprint";
++
++        /** First argument that selects the fingerprint mode of ddm-helper. */
++        constexpr const char *kHelperArgument = "--fingerprint";
++
++        enum Opcode : quint32 {
++            Message = 16, // bool error, QString text: a PAM info or error message
++            Result = 17,  // quint32 ResultCode, qint32 PAM return code
++        };
++
++        enum ResultCode : quint32 {
++            Success = 0,     // pam_authenticate() and pam_acct_mgmt() succeeded
++            Failed = 1,      // the reader rejected the finger
++            Unavailable = 2, // no reader, no enrolled finger, lockout, any other error
++            TimedOut = 3,    // the reader waited and nobody touched it
++        };
++
++        /** Exit status of the helper: 0 only together with a Success frame. */
++        constexpr int kExitSuccess = 0;
++        constexpr int kExitFailure = 3;
++    }
++}
++
++#endif // DDM_FINGERPRINTPROTOCOL_H
+diff --git a/src/common/Messages.h b/src/common/Messages.h
+index 2b5191d..f070b2d 100644
+--- a/src/common/Messages.h
++++ b/src/common/Messages.h
+@@ -35,6 +35,12 @@ namespace DDM {
+         Lock,
+         Unlock,
+         Logout,
++
++        // Fingerprint unlock of a locked session. Only sent to a daemon that
++        // advertised Capability::FingerprintUnlock: an older daemon cannot
++        // frame the payload of a message it does not know.
++        StartFingerprint = 0x4600, // QString user
++        StopFingerprint,           // no payload
+     };
+ 
+     enum class TreelandMessages {
+@@ -54,6 +60,22 @@ namespace DDM {
+         ShowGreeter,
+         SessionDirs,
+         LastLogin,
++
++        // Only sent to a greeter that sent StartFingerprint.
++        FingerprintStatus = 0x4600, // QString user, quint32 state, QString text
++    };
++
++    /**
++     * States carried by DaemonMessages::FingerprintStatus. A match is not
++     * reported here: the daemon unlocks the session and sends
++     * UserActivateMessage, exactly as after a correct password.
++     */
++    enum class FingerprintState : quint32 {
++        Listening = 1, // the reader waits for a finger; text is the PAM prompt
++        Retry,         // a touch was rejected, still listening; text is the PAM error
++        Failed,        // the conversation ended without a match; may be started again
++        Unavailable,   // cannot be used now; text may say why. Do not start again
++        TimedOut,      // nobody touched the reader; may be started again on activity
+     };
+ 
+     enum Capability {
+@@ -62,7 +84,8 @@ namespace DDM {
+         Reboot = 0x0002,
+         Suspend = 0x0004,
+         Hibernate = 0x0008,
+-        HybridSleep = 0x0010
++        HybridSleep = 0x0010,
++        FingerprintUnlock = 0x0100
+     };
+ 
+     Q_DECLARE_FLAGS(Capabilities, Capability)
+diff --git a/src/daemon/CMakeLists.txt b/src/daemon/CMakeLists.txt
+index 2726f79..f353c16 100644
+--- a/src/daemon/CMakeLists.txt
++++ b/src/daemon/CMakeLists.txt
+@@ -34,6 +34,7 @@ set(DAEMON_SOURCES
+     DdeSeatdControl.cpp
+     Display.cpp
+     DisplayManager.cpp
++    FingerprintAuth.cpp
+     LogindDBusTypes.cpp
+     PowerManager.cpp
+     SeatManager.cpp
+diff --git a/src/daemon/Display.cpp b/src/daemon/Display.cpp
+index 8dd98fb..0ba1002 100644
+--- a/src/daemon/Display.cpp
++++ b/src/daemon/Display.cpp
+@@ -27,6 +27,7 @@
+ #include "DaemonApp.h"
+ #include "DdeSeatdControl.h"
+ #include "DisplayManager.h"
++#include "FingerprintAuth.h"
+ #include "Messages.h"
+ #include "SeatManager.h"
+ #include "SocketServer.h"
+@@ -65,6 +66,16 @@
+ #define STRINGIFY(x) #x
+ 
+ namespace DDM {
++    // A conversation of pam_fprintd ends after three rejected fingers. After
++    // this many of them in a row only the password is left, until the user
++    // authenticates again.
++    static constexpr int kFingerprintMaxFailedRuns = 3;
++
++    // Upper bound on how often a greeter can make the daemon start the
++    // fingerprint helper, whatever the reason.
++    static constexpr int kFingerprintMaxStarts = 6;
++    static constexpr qint64 kFingerprintStartWindowMs = 60 * 1000;
++
+     static bool isTtyInUse(const QString &desiredTty) {
+         char **sessions = nullptr;
+         auto guard = qScopeGuard([&sessions] {
+@@ -383,6 +394,25 @@ namespace DDM {
+ 
+         // connect login result signals
+         connect(this, &Display::loginFailed, m_socketServer, &SocketServer::loginFailed);
++
++        // connect fingerprint signals
++        connect(m_socketServer, &SocketServer::startFingerprint, this, &Display::startFingerprint);
++        connect(m_socketServer, &SocketServer::stopFingerprint, this, &Display::stopFingerprint);
++        connect(this, &Display::fingerprintStatus, m_socketServer, &SocketServer::fingerprintStatus);
++        connect(m_socketServer, &SocketServer::disconnected, this, [this](QLocalSocket *socket) {
++            if (m_fingerprint && (!m_fingerprintSocket || m_fingerprintSocket == socket))
++                cancelFingerprint("greeter disconnected");
++        });
++
++        // The reader must not stay claimed across a suspend, whatever the
++        // greeter does.
++        m_fingerprintClock.start();
++        QDBusConnection::systemBus().connect(Logind::serviceName(),
++                                             Logind::managerPath(),
++                                             Logind::managerIfaceName(),
++                                             QStringLiteral("PrepareForSleep"),
++                                             this,
++                                             SLOT(onPrepareForSleep(bool)));
+     }
+ 
+     Display::~Display() {
+@@ -458,6 +488,9 @@ namespace DDM {
+         m_logoutSessionId.clear();
+         m_logoutTty = 0;
+ 
++        cancelFingerprint("display stopped");
++        m_fingerprintFailedRuns.clear();
++
+         for (auto *auth : std::as_const(auths)) {
+             disconnect(auth, &Auth::sessionFinished, nullptr, nullptr);
+             delete auth;
+@@ -1027,6 +1060,10 @@ namespace DDM {
+             return;
+         }
+ 
++        // The greeter leaves the lock screen of whoever it was showing.
++        m_fingerprintFailedRuns.remove(user);
++        cancelFingerprint("login accepted");
++
+         DaemonApp::instance()->displayManager()->setLastActivatedUser(user);
+ 
+         if (!startUserSession(auth, session)) {
+@@ -1165,6 +1202,11 @@ namespace DDM {
+ 
+             qWarning() << "Session for user" << auth->user << "finished";
+ 
++            // No session, nothing to unlock.
++            if (m_fingerprint && m_fingerprint->user() == auth->user)
++                cancelFingerprint("session finished");
++            m_fingerprintFailedRuns.remove(auth->user);
++
+             if (auth->type == Treeland && !shuttingDown) {
+                 if (lastTreeland) {
+                     if (m_logoutState == LogoutState::None) {
+@@ -1280,6 +1322,9 @@ namespace DDM {
+             }
+         }
+ 
++        if (auth && m_fingerprint && m_fingerprint->user() == auth->user)
++            cancelFingerprint("logout requested");
++
+         const bool lastTreeland = isLastActiveTreelandSession(auths, auth);
+         const bool shuttingDown = systemIsShuttingDown();
+         const uid_t uid = auth ? resolveUid(id, auth->user) : 0;
+@@ -1340,6 +1385,23 @@ namespace DDM {
+             return;
+         }
+ 
++        // The password ends a fingerprint lockout of this daemon, and the
++        // conversation that may still be listening.
++        m_fingerprintFailedRuns.remove(user);
++        cancelFingerprint("password accepted");
++
++        if (unlockSession(user))
++            return;
++
++        // PAM authentication succeeded.  The missing session is not a wrong
++        // password; reporting loginFailed here makes the greeter show
++        // "Password is incorrect" for a correct password after a session is
++        // torn down or a stale UserLoggedIn arrives.  Keep the distinction.
++        qWarning() << "No active session found for user" << user
++                   << "after successful authentication";
++    }
++
++    bool Display::unlockSession(const QString &user) {
+         // Find the auth that started the session, which contains full informations
+         for (auto *activeAuth : std::as_const(auths)) {
+             if (activeAuth->user == user && !activeAuth->xdgSessionId.isEmpty()) {
+@@ -1355,15 +1417,165 @@ namespace DDM {
+                 else if (!daemonApp->seatdControl()->requestSwitchVt(activeAuth->tty))
+                     qWarning() << "Failed to switch to session VT" << activeAuth->tty << "for user" << user;
+                 qInfo() << "Successfully identified user" << user;
+-                return;
++                return true;
+             }
+         }
++        return false;
++    }
+ 
+-        // PAM authentication succeeded.  The missing session is not a wrong
+-        // password; reporting loginFailed here makes the greeter show
+-        // "Password is incorrect" for a correct password after a session is
+-        // torn down or a stale UserLoggedIn arrives.  Keep the distinction.
+-        qWarning() << "No active session found for user" << user
+-                   << "after successful authentication";
++    Auth *Display::openedSessionOf(const QString &user) const {
++        for (auto *auth : std::as_const(auths)) {
++            if (auth->user == user && auth->sessionOpened && !auth->xdgSessionId.isEmpty())
++                return auth;
++        }
++        return nullptr;
++    }
++
++    void Display::sendFingerprintStatus(const QString &user, quint32 state, const QString &text) {
++        if (m_fingerprintSocket)
++            emit fingerprintStatus(m_fingerprintSocket, user, state, text);
++    }
++
++    void Display::cancelFingerprint(const char *reason) {
++        if (!m_fingerprint)
++            return;
++
++        qInfo() << "[Display] Stopping fingerprint conversation of user"
++                << m_fingerprint->user() << ":" << reason;
++        FingerprintAuth *fingerprint = m_fingerprint;
++        m_fingerprint = nullptr;
++        m_fingerprintSocket.clear();
++        // Drops the result: a match that was not acted on yet unlocks nothing.
++        fingerprint->cancel();
++        fingerprint->deleteLater();
++    }
++
++    void Display::onPrepareForSleep(bool preparing) {
++        if (preparing)
++            cancelFingerprint("system is going to sleep");
++    }
++
++    void Display::stopFingerprint(QLocalSocket *socket) {
++        if (m_fingerprint && m_fingerprintSocket == socket)
++            cancelFingerprint("greeter request");
++    }
++
++    void Display::startFingerprint(QLocalSocket *socket, const QString &user) {
++        if (m_fingerprint && m_fingerprintSocket == socket && m_fingerprint->user() == user) {
++            // Already listening for this user: repeat the prompt, if any.
++            if (!m_fingerprint->prompt().isEmpty())
++                sendFingerprintStatus(user, quint32(FingerprintState::Listening),
++                                      m_fingerprint->prompt());
++            return;
++        }
++
++        // There is one reader and one lock screen: a new request replaces
++        // whatever was running.
++        cancelFingerprint("replaced by a new request");
++
++        const auto refuse = [&](const char *why) {
++            qInfo() << "[Display] Fingerprint not started for user" << user << ":" << why;
++            emit fingerprintStatus(socket, user, quint32(FingerprintState::Unavailable), QString());
++        };
++
++        if (user.isEmpty() || user == QLatin1String("dde")) {
++            refuse("not a session user");
++            return;
++        }
++
++        if (m_logoutState != LogoutState::None || isUserLoggingOut(user)) {
++            refuse("logout teardown/restart in progress");
++            return;
++        }
++
++        // A fingerprint only unlocks a session that a password opened. The
++        // first login must take the password: it is what unlocks the keyring,
++        // and it is what the greeter asks for.
++        if (!openedSessionOf(user)) {
++            refuse("no opened session");
++            return;
++        }
++
++        if (m_fingerprintFailedRuns.value(user) >= kFingerprintMaxFailedRuns) {
++            refuse("too many rejected fingers, the password is required");
++            return;
++        }
++
++        const qint64 now = m_fingerprintClock.elapsed();
++        while (!m_fingerprintStarts.isEmpty()
++               && now - m_fingerprintStarts.first() > kFingerprintStartWindowMs)
++            m_fingerprintStarts.removeFirst();
++        if (m_fingerprintStarts.size() >= kFingerprintMaxStarts) {
++            refuse("too many requests");
++            return;
++        }
++        m_fingerprintStarts.append(now);
++
++        qInfo() << "[Display] Starting fingerprint conversation for user" << user;
++
++        auto *fingerprint = new FingerprintAuth(user, this);
++        m_fingerprint = fingerprint;
++        m_fingerprintSocket = socket;
++
++        connect(fingerprint, &FingerprintAuth::message, this,
++                [this, fingerprint](bool error, const QString &text) {
++            if (fingerprint != m_fingerprint)
++                return;
++            sendFingerprintStatus(fingerprint->user(),
++                                  quint32(error ? FingerprintState::Retry
++                                                : FingerprintState::Listening),
++                                  text);
++        });
++        connect(fingerprint, &FingerprintAuth::finished, this,
++                [this, fingerprint](FingerprintAuth::Result result, const QString &text) {
++            fingerprint->deleteLater();
++            // A conversation that was replaced or cancelled has no say.
++            if (fingerprint != m_fingerprint)
++                return;
++
++            const QString user = fingerprint->user();
++            const QPointer<QLocalSocket> socket = m_fingerprintSocket;
++            m_fingerprint = nullptr;
++            m_fingerprintSocket.clear();
++
++            const auto report = [&](FingerprintState state, const QString &reason = QString()) {
++                if (socket)
++                    emit fingerprintStatus(socket, user, quint32(state), reason);
++            };
++
++            switch (result) {
++            case FingerprintAuth::Result::Success:
++                break;
++            case FingerprintAuth::Result::Failed:
++                qInfo() << "[Display] Fingerprint rejected for user" << user;
++                ++m_fingerprintFailedRuns[user];
++                report(FingerprintState::Failed);
++                return;
++            case FingerprintAuth::Result::TimedOut:
++                qInfo() << "[Display] Fingerprint conversation timed out for user" << user;
++                report(FingerprintState::TimedOut);
++                return;
++            case FingerprintAuth::Result::Unavailable:
++                qInfo() << "[Display] Fingerprint unavailable for user" << user;
++                report(FingerprintState::Unavailable, text);
++                return;
++            }
++
++            // PAM authenticated the user. The state may have changed while
++            // the reader was listening, so check again what start checked.
++            if (m_logoutState != LogoutState::None || isUserLoggingOut(user)
++                || !openedSessionOf(user)) {
++                qWarning() << "[Display] Fingerprint accepted for user" << user
++                           << "but there is no session to unlock";
++                report(FingerprintState::Unavailable);
++                return;
++            }
++
++            qInfo() << "[Display] Fingerprint accepted for user" << user;
++            m_fingerprintFailedRuns.remove(user);
++            unlockSession(user);
++        });
++
++        fingerprint->start();
+     }
+ }
+diff --git a/src/daemon/Display.h b/src/daemon/Display.h
+index 92e17b4..80f7f6e 100644
+--- a/src/daemon/Display.h
++++ b/src/daemon/Display.h
+@@ -28,6 +28,7 @@
+ #include <QDir>
+ #include <QElapsedTimer>
+ #include <QHash>
++#include <QList>
+ 
+ #include <sys/types.h>
+ 
+@@ -38,6 +39,7 @@ class QTimer;
+ 
+ namespace DDM {
+     class Auth;
++    class FingerprintAuth;
+     class XorgDisplayServer;
+     class TreelandDisplayServer;
+     class SeatManager;
+@@ -135,6 +137,18 @@ namespace DDM {
+         void lock(QLocalSocket *socket, const QString &id);
+         void unlock(QLocalSocket *socket, const QString &user, const QString &password);
+ 
++        /**
++         * Start listening for a fingerprint of the owner of a locked
++         * session, next to the password prompt of the lock screen.
++         *
++         * Refused for a user without an opened session: the first login
++         * always takes the password, which also unlocks the keyring.
++         */
++        void startFingerprint(QLocalSocket *socket, const QString &user);
++
++        /** Stop the fingerprint conversation started through @p socket. */
++        void stopFingerprint(QLocalSocket *socket);
++
+     signals:
+         /** Emitted when stop() */
+         void stopped();
+@@ -144,6 +158,12 @@ namespace DDM {
+         /////////////////////////////////////////////////////
+         
+         void loginFailed(QLocalSocket *socket, const QString &user);
++        void fingerprintStatus(QLocalSocket *socket, const QString &user,
++                               quint32 state, const QString &text);
++
++    private slots:
++        /** Listener for org.freedesktop.login1.Manager.PrepareForSleep */
++        void onPrepareForSleep(bool preparing);
+ 
+     private:
+         /**
+@@ -217,6 +237,41 @@ namespace DDM {
+          */
+         void recordLastLogin(const QString &user, const Session *session = nullptr);
+ 
++        /** The Auth that holds the opened session of @p user, if any. */
++        Auth *openedSessionOf(const QString &user) const;
++
++        /**
++         * Unlock and activate the opened session of a user PAM has just
++         * authenticated, by password or by fingerprint.
++         *
++         * @return false if the user has no opened session
++         */
++        bool unlockSession(const QString &user);
++
++        /** Kill the running fingerprint conversation, if any. */
++        void cancelFingerprint(const char *reason);
++
++        /** Tell the greeter that asked for it how the fingerprint is doing. */
++        void sendFingerprintStatus(const QString &user, quint32 state,
++                                   const QString &text = QString());
++
++        /** Running fingerprint conversation; there is at most one. */
++        FingerprintAuth *m_fingerprint{ nullptr };
++
++        /** Greeter connection that asked for it. */
++        QPointer<QLocalSocket> m_fingerprintSocket;
++
++        /**
++         * Conversations that ended with a rejected finger, per user, since
++         * that user last authenticated. At the limit only the password is
++         * left.
++         */
++        QHash<QString, int> m_fingerprintFailedRuns;
++
++        /** Start times of the latest conversations, for the rate limit. */
++        QList<qint64> m_fingerprintStarts;
++        QElapsedTimer m_fingerprintClock;
++
+         LogoutState m_logoutState{ LogoutState::None };
+         uid_t m_logoutUid{ 0 };
+         QString m_logoutSessionId;
+diff --git a/src/daemon/FingerprintAuth.cpp b/src/daemon/FingerprintAuth.cpp
+new file mode 100644
+index 0000000..015935c
+--- /dev/null
++++ b/src/daemon/FingerprintAuth.cpp
+@@ -0,0 +1,305 @@
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#include "FingerprintAuth.h"
++
++#include "Constants.h"
++#include "FingerprintProtocol.h"
++
++#include <QCoreApplication>
++#include <QDataStream>
++#include <QIODevice>
++#include <QDebug>
++#include <QSocketNotifier>
++#include <QTimer>
++
++#include <cerrno>
++#include <cstring>
++
++#include <fcntl.h>
++#include <sys/socket.h>
++#include <unistd.h>
++
++namespace DDM {
++
++    namespace {
++        constexpr int kHeaderSize = sizeof(quint32);
++        constexpr quint32 kMaxFrameSize = 1 << 16;
++
++        // pam_fprintd gives up after 30 seconds without a finger and after
++        // three rejected fingers. A helper that is still there after this
++        // long is stuck.
++        constexpr int kWatchdogMs = 150 * 1000;
++
++        // pam_fprintd explains an immediate refusal with an error message
++        // ("Too many failed fingerprint attempts", "Your password is
++        // required"). After the reader has been waiting, its last error no
++        // longer explains anything.
++        constexpr qint64 kRefusalMs = 3000;
++
++        // A prompt is only worth showing if the conversation is still there
++        // a moment later.
++        constexpr int kPromptDelayMs = 300;
++    }
++
++    FingerprintAuth::FingerprintAuth(const QString &user, QObject *parent)
++        : QObject(parent)
++        , m_user(user)
++    {
++    }
++
++    FingerprintAuth::~FingerprintAuth()
++    {
++        cancel();
++    }
++
++    void FingerprintAuth::start()
++    {
++        if (m_process || m_done)
++            return;
++
++        m_elapsed.start();
++
++        int sv[2];
++        if (::socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, sv) == -1) {
++            qWarning() << "[Fingerprint] socketpair failed:" << strerror(errno);
++            // Report from the event loop, like every other result.
++            QMetaObject::invokeMethod(this, [this] { finish(Result::Unavailable); },
++                                      Qt::QueuedConnection);
++            return;
++        }
++        m_fd = sv[0];
++        ::fcntl(m_fd, F_SETFL, ::fcntl(m_fd, F_GETFL, 0) | O_NONBLOCK);
++
++        m_process = new QProcess(this);
++        // The helper's end of the socketpair is the only descriptor that has
++        // to survive exec(); everything else of the daemon is FD_CLOEXEC.
++        m_process->setChildProcessModifier([sv]() {
++            ::close(sv[0]);
++            ::fcntl(sv[1], F_SETFD, 0);
++        });
++        m_process->setProgram(QStringLiteral("%1/ddm-helper").arg(QStringLiteral(LIBEXEC_INSTALL_DIR)));
++        m_process->setArguments({ QString::fromLatin1(FingerprintProtocol::kHelperArgument),
++                                  QString::number(sv[1]),
++                                  m_user });
++        m_process->setStandardInputFile(QProcess::nullDevice());
++        m_process->setProcessChannelMode(QProcess::ForwardedChannels);
++
++        connect(m_process, &QProcess::errorOccurred, this, [this](QProcess::ProcessError error) {
++            qWarning() << "[Fingerprint] helper error:" << error;
++            // Any other error is followed by finished().
++            if (error == QProcess::FailedToStart)
++                finish(Result::Unavailable);
++        });
++        connect(m_process, QOverload<int, QProcess::ExitStatus>::of(&QProcess::finished),
++                this, &FingerprintAuth::onProcessFinished);
++
++        m_notifier = new QSocketNotifier(m_fd, QSocketNotifier::Read, this);
++        connect(m_notifier, &QSocketNotifier::activated, this, &FingerprintAuth::onReadyRead);
++
++        m_watchdog = new QTimer(this);
++        m_watchdog->setSingleShot(true);
++        connect(m_watchdog, &QTimer::timeout, this, [this] {
++            qWarning() << "[Fingerprint] helper did not finish in time, giving up";
++            finish(Result::Unavailable);
++        });
++        m_watchdog->start(kWatchdogMs);
++
++        m_promptTimer = new QTimer(this);
++        m_promptTimer->setSingleShot(true);
++        m_promptTimer->setInterval(kPromptDelayMs);
++        connect(m_promptTimer, &QTimer::timeout, this, [this] {
++            if (m_done)
++                return;
++            m_prompt = m_pendingPrompt;
++            Q_EMIT message(false, m_prompt);
++        });
++
++        m_process->start();
++        ::close(sv[1]);
++    }
++
++    void FingerprintAuth::cancel()
++    {
++        m_done = true;
++        release();
++    }
++
++    void FingerprintAuth::release()
++    {
++        if (m_watchdog)
++            m_watchdog->stop();
++        if (m_promptTimer)
++            m_promptTimer->stop();
++        if (m_notifier) {
++            m_notifier->setEnabled(false);
++            m_notifier->deleteLater();
++            m_notifier = nullptr;
++        }
++        if (m_fd >= 0) {
++            ::close(m_fd);
++            m_fd = -1;
++        }
++        if (m_process) {
++            QProcess *process = m_process;
++            m_process = nullptr;
++            process->disconnect(this);
++            if (process->state() == QProcess::NotRunning) {
++                process->deleteLater();
++            } else {
++                // ~QProcess() waits for a running child. Hand the process
++                // over to the application and let it delete itself once the
++                // kill has been reaped, so that nothing here blocks.
++                process->setParent(QCoreApplication::instance());
++                connect(process, QOverload<int, QProcess::ExitStatus>::of(&QProcess::finished),
++                        process, &QObject::deleteLater);
++                process->kill();
++            }
++        }
++    }
++
++    void FingerprintAuth::finish(Result result)
++    {
++        if (m_done)
++            return;
++        m_done = true;
++
++        QString text;
++        if (result == Result::Unavailable && m_elapsed.elapsed() < kRefusalMs)
++            text = m_lastError;
++
++        release();
++        Q_EMIT finished(result, text);
++    }
++
++    void FingerprintAuth::drain()
++    {
++        if (m_fd < 0)
++            return;
++        char chunk[4096];
++        for (;;) {
++            const ssize_t r = ::read(m_fd, chunk, sizeof(chunk));
++            if (r > 0) {
++                m_buffer.append(chunk, static_cast<int>(r));
++                if (m_buffer.size() > static_cast<int>(4 * kMaxFrameSize))
++                    break;
++                continue;
++            }
++            if (r < 0 && errno == EINTR)
++                continue;
++            // End of file, nothing more for now, or an error: the exit of
++            // the helper decides what happens next.
++            if (r == 0 && m_notifier)
++                m_notifier->setEnabled(false);
++            break;
++        }
++    }
++
++    void FingerprintAuth::parseFrames()
++    {
++        while (!m_done && m_buffer.size() >= kHeaderSize) {
++            quint32 len = 0;
++            {
++                QDataStream lenStream(m_buffer);
++                lenStream >> len;
++            }
++            if (len < sizeof(quint32) || len > kMaxFrameSize) {
++                qWarning() << "[Fingerprint] invalid frame length" << len;
++                finish(Result::Unavailable);
++                return;
++            }
++            if (m_buffer.size() < static_cast<int>(len + kHeaderSize))
++                return;
++
++            const QByteArray payload = m_buffer.mid(kHeaderSize, len);
++            m_buffer.remove(0, static_cast<int>(len + kHeaderSize));
++
++            QDataStream in(payload);
++            quint32 op = 0;
++            in >> op;
++            switch (op) {
++            case FingerprintProtocol::Message: {
++                bool error = false;
++                QString text;
++                in >> error >> text;
++                if (in.status() != QDataStream::Ok)
++                    break;
++                qInfo() << "[Fingerprint] PAM" << (error ? "error:" : "info:") << text;
++                if (error) {
++                    m_lastError = text;
++                    m_promptTimer->stop();
++                    Q_EMIT message(true, text);
++                } else {
++                    m_lastError.clear();
++                    m_pendingPrompt = text;
++                    m_promptTimer->start();
++                }
++                break;
++            }
++            case FingerprintProtocol::Result: {
++                quint32 result = 0;
++                qint32 pamCode = 0;
++                in >> result >> pamCode;
++                if (in.status() != QDataStream::Ok || m_haveResult) {
++                    // A truncated or repeated result is not a result.
++                    qWarning() << "[Fingerprint] invalid result frame";
++                    finish(Result::Unavailable);
++                    return;
++                }
++                qInfo() << "[Fingerprint] helper result" << result << "PAM code" << pamCode;
++                m_haveResult = true;
++                m_result = result;
++                break;
++            }
++            default:
++                qWarning() << "[Fingerprint] unknown opcode" << op;
++                finish(Result::Unavailable);
++                return;
++            }
++        }
++    }
++
++    void FingerprintAuth::onReadyRead()
++    {
++        drain();
++        parseFrames();
++    }
++
++    void FingerprintAuth::onProcessFinished(int exitCode, QProcess::ExitStatus status)
++    {
++        // The result frame may still be in the socket buffer.
++        drain();
++        parseFrames();
++        if (m_done)
++            return;
++
++        const bool cleanExit = status == QProcess::NormalExit;
++        qInfo() << "[Fingerprint] helper finished, exitCode" << exitCode << "status" << status;
++
++        // A match needs both: the result frame written after PAM succeeded
++        // and a normal exit with the matching status. A crash, a signal, an
++        // exit without a frame or a frame that disagrees with the exit status
++        // is never a match.
++        if (cleanExit && m_haveResult) {
++            const bool success = m_result == FingerprintProtocol::Success;
++            if (success == (exitCode == FingerprintProtocol::kExitSuccess)) {
++                switch (m_result) {
++                case FingerprintProtocol::Success:
++                    finish(Result::Success);
++                    return;
++                case FingerprintProtocol::Failed:
++                    finish(Result::Failed);
++                    return;
++                case FingerprintProtocol::TimedOut:
++                    finish(Result::TimedOut);
++                    return;
++                default:
++                    break;
++                }
++            } else {
++                qCritical() << "[Fingerprint] result" << m_result
++                            << "disagrees with exit status" << exitCode;
++            }
++        }
++        finish(Result::Unavailable);
++    }
++} // namespace DDM
+diff --git a/src/daemon/FingerprintAuth.h b/src/daemon/FingerprintAuth.h
+new file mode 100644
+index 0000000..e557d36
+--- /dev/null
++++ b/src/daemon/FingerprintAuth.h
+@@ -0,0 +1,96 @@
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#ifndef DDM_FINGERPRINTAUTH_H
++#define DDM_FINGERPRINTAUTH_H
++
++#include <QByteArray>
++#include <QElapsedTimer>
++#include <QObject>
++#include <QProcess>
++#include <QString>
++
++class QSocketNotifier;
++class QTimer;
++
++namespace DDM {
++    /**
++     * One fingerprint conversation for the owner of a locked session.
++     *
++     * Auth::authenticate() blocks the daemon until PAM answers, which is fine
++     * for a password and not for a reader that waits for a finger. This class
++     * starts "ddm-helper --fingerprint" and follows it from the event loop,
++     * so a password can be checked while the reader is listening.
++     *
++     * The object reports exactly one finished(), unless cancel() was called
++     * or it was destroyed first. Neither of them blocks.
++     */
++    class FingerprintAuth : public QObject {
++        Q_OBJECT
++    public:
++        enum class Result {
++            Success,     // PAM authenticated the user
++            Failed,      // the reader rejected the finger
++            Unavailable, // cannot be used now
++            TimedOut,    // nobody touched the reader
++        };
++        Q_ENUM(Result)
++
++        FingerprintAuth(const QString &user, QObject *parent = nullptr);
++        ~FingerprintAuth() override;
++
++        /** User the conversation authenticates. */
++        const QString &user() const { return m_user; }
++
++        /** Last prompt reported by message(), to answer a repeated start request. */
++        const QString &prompt() const { return m_prompt; }
++
++        /** Start the helper. Failures are reported through finished(). */
++        void start();
++
++        /** Kill the helper and drop its result. No signal is emitted. */
++        void cancel();
++
++    Q_SIGNALS:
++        /**
++         * A PAM message of the running conversation: the prompt of the
++         * reader, or the error of a rejected touch. A prompt is held back
++         * for a moment and dropped if the conversation ends first, so that
++         * a stack that refuses at once shows nothing.
++         */
++        void message(bool error, const QString &text);
++
++        /**
++         * The conversation ended.
++         *
++         * @param result Success only if the helper reported a PAM success
++         *               and exited normally with status 0
++         * @param text PAM error message of an immediate refusal, or empty
++         */
++        void finished(DDM::FingerprintAuth::Result result, const QString &text);
++
++    private:
++        void onReadyRead();
++        void onProcessFinished(int exitCode, QProcess::ExitStatus status);
++        void drain();
++        void parseFrames();
++        void finish(Result result);
++        void release();
++
++        QString m_user;
++        QProcess *m_process { nullptr };
++        QSocketNotifier *m_notifier { nullptr };
++        QTimer *m_watchdog { nullptr };
++        QTimer *m_promptTimer { nullptr };
++        int m_fd { -1 };
++        QByteArray m_buffer;
++        QElapsedTimer m_elapsed;
++        QString m_prompt;
++        QString m_pendingPrompt;
++        QString m_lastError;
++        bool m_haveResult { false };
++        quint32 m_result { 0 };
++        bool m_done { false };
++    };
++}
++
++#endif // DDM_FINGERPRINTAUTH_H
+diff --git a/src/daemon/SocketServer.cpp b/src/daemon/SocketServer.cpp
+index 1660b27..af83ac7 100644
+--- a/src/daemon/SocketServer.cpp
++++ b/src/daemon/SocketServer.cpp
+@@ -149,8 +149,12 @@ namespace DDM {
+                     qDebug() << "Message received from greeter: Connect";
+                     daemonApp->treelandConnector()->connect(socketPath);
+ 
+-                    // send capabilities
+-                    SocketWriter(socket) << quint32(DaemonMessages::Capabilities) << quint32(daemonApp->powerManager()->capabilities());
++                    // send capabilities. FingerprintUnlock tells the greeter
++                    // that this daemon understands StartFingerprint and
++                    // StopFingerprint; a greeter must not send them otherwise.
++                    SocketWriter(socket) << quint32(DaemonMessages::Capabilities)
++                                         << (quint32(daemonApp->powerManager()->capabilities())
++                                             | quint32(Capability::FingerprintUnlock));
+ 
+                     // send host name
+                     SocketWriter(socket) << quint32(DaemonMessages::HostName) << daemonApp->hostName();
+@@ -223,6 +227,28 @@ namespace DDM {
+                     emit unlock(socket, user, password);
+                 }
+                 break;
++                case GreeterMessages::StartFingerprint: {
++                    QString user;
++                    input >> user;
++                    if (!input.commitTransaction())
++                        return;
++
++                    // log message
++                    qDebug() << "Message received from greeter: StartFingerprint";
++
++                    emit startFingerprint(socket, user);
++                }
++                break;
++                case GreeterMessages::StopFingerprint: {
++                    if (!input.commitTransaction())
++                        return;
++
++                    // log message
++                    qDebug() << "Message received from greeter: StopFingerprint";
++
++                    emit stopFingerprint(socket);
++                }
++                break;
+                 case GreeterMessages::PowerOff: {
+                     if (!input.commitTransaction())
+                         return;
+@@ -306,6 +332,11 @@ namespace DDM {
+         SocketWriter(socket) << quint32(DaemonMessages::LoginFailed) << user;
+     }
+ 
++    void SocketServer::fingerprintStatus(QLocalSocket *socket, const QString &user,
++                                         quint32 state, const QString &text) {
++        SocketWriter(socket) << quint32(DaemonMessages::FingerprintStatus) << user << state << text;
++    }
++
+     void SocketServer::informationMessage(QLocalSocket *socket, const QString &message) {
+         SocketWriter(socket) << quint32(DaemonMessages::InformationMessage) << message;
+     }
+diff --git a/src/daemon/SocketServer.h b/src/daemon/SocketServer.h
+index fbbbc3d..f0c271a 100644
+--- a/src/daemon/SocketServer.h
++++ b/src/daemon/SocketServer.h
+@@ -48,6 +48,8 @@ namespace DDM {
+     public slots:
+         void informationMessage(QLocalSocket *socket, const QString &message);
+         void loginFailed(QLocalSocket *socket, const QString &user);
++        void fingerprintStatus(QLocalSocket *socket, const QString &user,
++                               quint32 state, const QString &text);
+ 
+     signals:
+         void login(QLocalSocket *socket,
+@@ -59,6 +61,8 @@ namespace DDM {
+                   const QString &id);
+         void unlock(QLocalSocket *socket,
+                    const QString &user, const QString &password);
++        void startFingerprint(QLocalSocket *socket, const QString &user);
++        void stopFingerprint(QLocalSocket *socket);
+         void connected(QLocalSocket *socket);
+         void disconnected(QLocalSocket *socket);
+ 
+diff --git a/src/helper/CMakeLists.txt b/src/helper/CMakeLists.txt
+index 7c95b18..c2a191a 100644
+--- a/src/helper/CMakeLists.txt
++++ b/src/helper/CMakeLists.txt
+@@ -9,6 +9,7 @@
+ # Everything a session needs is part of the request.
+ set(HELPER_SOURCES
+     HelperApp.cpp
++    FingerprintHelper.cpp
+     ${CMAKE_SOURCE_DIR}/src/daemon/UserSession.cpp
+ )
+ 
+diff --git a/src/helper/FingerprintHelper.cpp b/src/helper/FingerprintHelper.cpp
+new file mode 100644
+index 0000000..c8fd07d
+--- /dev/null
++++ b/src/helper/FingerprintHelper.cpp
+@@ -0,0 +1,179 @@
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#include "FingerprintHelper.h"
++
++#include "FingerprintProtocol.h"
++
++#include <QByteArray>
++#include <QDataStream>
++#include <QIODevice>
++#include <QString>
++
++#include <security/pam_appl.h>
++
++#include <cerrno>
++#include <climits>
++#include <clocale>
++#include <csignal>
++#include <cstdlib>
++#include <cstring>
++#include <ctime>
++
++#include <sys/prctl.h>
++#include <sys/socket.h>
++#include <unistd.h>
++
++namespace DDM {
++
++    namespace {
++        // pam_fprintd reports "nobody touched the reader" and "the reader
++        // cannot be used" with the same PAM_AUTHINFO_UNAVAIL. A refusal comes
++        // at once; its own timeout is 30 seconds by default.
++        constexpr time_t kTimedOutAfterSeconds = 10;
++
++        struct Conversation {
++            int fd { -1 };
++            int messages { 0 };
++        };
++
++        bool writeAll(int fd, const void *buf, size_t len)
++        {
++            const char *p = static_cast<const char *>(buf);
++            size_t off = 0;
++            while (off < len) {
++                // MSG_NOSIGNAL: the daemon may already have closed its end.
++                const ssize_t w = ::send(fd, p + off, len - off, MSG_NOSIGNAL);
++                if (w < 0) {
++                    if (errno == EINTR)
++                        continue;
++                    return false;
++                }
++                if (w == 0)
++                    return false;
++                off += static_cast<size_t>(w);
++            }
++            return true;
++        }
++
++        void sendFrame(int fd, quint32 op, const QByteArray &payload)
++        {
++            QByteArray frame;
++            {
++                QDataStream ds(&frame, QIODevice::WriteOnly);
++                ds << static_cast<quint32>(payload.size() + sizeof(quint32));
++                ds << op;
++                ds.writeRawData(payload.constData(), payload.size());
++            }
++            writeAll(fd, frame.constData(), frame.size());
++        }
++
++        void sendResult(int fd, quint32 result, int pamCode)
++        {
++            QByteArray payload;
++            {
++                QDataStream ds(&payload, QIODevice::WriteOnly);
++                ds << result << static_cast<qint32>(pamCode);
++            }
++            sendFrame(fd, FingerprintProtocol::Result, payload);
++        }
++
++        int converse(int num_msg,
++                     const struct pam_message **msg,
++                     struct pam_response **resp,
++                     void *appdata)
++        {
++            auto *conversation = static_cast<Conversation *>(appdata);
++            if (num_msg <= 0 || num_msg > PAM_MAX_NUM_MSG || !msg || !resp)
++                return PAM_CONV_ERR;
++
++            // This conversation has nothing to answer with. A stack that asks
++            // for a password or any other input must fail instead of getting
++            // an empty answer.
++            for (int i = 0; i < num_msg; ++i) {
++                if (msg[i]->msg_style != PAM_TEXT_INFO && msg[i]->msg_style != PAM_ERROR_MSG)
++                    return PAM_CONV_ERR;
++            }
++
++            *resp = static_cast<struct pam_response *>(calloc(num_msg, sizeof(struct pam_response)));
++            if (!*resp)
++                return PAM_BUF_ERR;
++
++            for (int i = 0; i < num_msg; ++i) {
++                QByteArray payload;
++                {
++                    QDataStream ds(&payload, QIODevice::WriteOnly);
++                    ds << (msg[i]->msg_style == PAM_ERROR_MSG)
++                       << QString::fromLocal8Bit(msg[i]->msg ? msg[i]->msg : "");
++                }
++                sendFrame(conversation->fd, FingerprintProtocol::Message, payload);
++                ++conversation->messages;
++            }
++            return PAM_SUCCESS;
++        }
++    }
++
++    int runFingerprintHelper(int argc, char **argv)
++    {
++        using namespace FingerprintProtocol;
++
++        // argv: ddm-helper --fingerprint <socketFd> <user>
++        if (argc != 4 || argv[3][0] == '\0')
++            return kExitFailure;
++
++        char *end = nullptr;
++        const long fd = strtol(argv[2], &end, 10);
++        if (end == argv[2] || *end != '\0' || fd < 0 || fd > INT_MAX)
++            return kExitFailure;
++        const char *user = argv[3];
++
++        // The daemon cancels a run by killing this process while it is
++        // blocked in pam_authenticate(); fprintd releases the reader when its
++        // client goes away. Do not outlive the daemon either: nobody would
++        // read the result.
++        ::signal(SIGTERM, SIG_DFL);
++        ::prctl(PR_SET_PDEATHSIG, SIGKILL);
++        if (::getppid() == 1)
++            return kExitFailure;
++
++        // pam_fprintd translates its messages for the current locale.
++        ::setlocale(LC_ALL, "");
++
++        Conversation conversation;
++        conversation.fd = static_cast<int>(fd);
++        const struct pam_conv conv = { converse, &conversation };
++
++        struct timespec started { };
++        ::clock_gettime(CLOCK_MONOTONIC, &started);
++
++        pam_handle_t *handle = nullptr;
++        int ret = pam_start(kPamService, user, &conv, &handle);
++        if (ret != PAM_SUCCESS) {
++            sendResult(conversation.fd, Unavailable, ret);
++            return kExitFailure;
++        }
++
++        // Everything but a PAM success of both calls is a failure.
++        quint32 result = Unavailable;
++        ret = pam_authenticate(handle, 0);
++        if (ret == PAM_SUCCESS) {
++            ret = pam_acct_mgmt(handle, 0);
++            if (ret == PAM_SUCCESS)
++                result = Success;
++        } else if (ret == PAM_AUTHINFO_UNAVAIL) {
++            struct timespec now { };
++            ::clock_gettime(CLOCK_MONOTONIC, &now);
++            if (now.tv_sec - started.tv_sec >= kTimedOutAfterSeconds)
++                result = TimedOut;
++        } else if ((ret == PAM_AUTH_ERR || ret == PAM_MAXTRIES) && conversation.messages > 0) {
++            // The reader talked to the user and rejected the finger. Without
++            // a message nothing was read: a stack that denies outright is
++            // not a wrong finger.
++            result = Failed;
++        }
++
++        pam_end(handle, ret);
++
++        sendResult(conversation.fd, result, ret);
++        return result == Success ? kExitSuccess : kExitFailure;
++    }
++} // namespace DDM
+diff --git a/src/helper/FingerprintHelper.h b/src/helper/FingerprintHelper.h
+new file mode 100644
+index 0000000..f1e0689
+--- /dev/null
++++ b/src/helper/FingerprintHelper.h
+@@ -0,0 +1,22 @@
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#ifndef DDM_FINGERPRINTHELPER_H
++#define DDM_FINGERPRINTHELPER_H
++
++namespace DDM {
++    /**
++     * Fingerprint mode of ddm-helper: one non-interactive PAM conversation
++     * on the "ddm-fingerprint" service for the given user.
++     *
++     * It never opens a session and never answers a PAM prompt. The result is
++     * written to the inherited socket and repeated in the exit status; the
++     * daemon cancels a run by killing the process.
++     *
++     * @param argc number of arguments
++     * @param argv ddm-helper --fingerprint <socketFd> <user>
++     * @return process exit status
++     */
++    int runFingerprintHelper(int argc, char **argv);
++}
++
++#endif // DDM_FINGERPRINTHELPER_H
+diff --git a/src/helper/HelperApp.cpp b/src/helper/HelperApp.cpp
+index a45943f..69da2a1 100644
+--- a/src/helper/HelperApp.cpp
++++ b/src/helper/HelperApp.cpp
+@@ -3,6 +3,8 @@
+ 
+ #include "HelperApp.h"
+ 
++#include "FingerprintHelper.h"
++#include "FingerprintProtocol.h"
+ #include "SignalHandler.h"
+ #include "TtyUtils.h"
+ #include "UserSession.h"
+@@ -583,6 +585,11 @@ namespace DDM {
+ 
+ int main(int argc, char **argv)
+ {
++    // The fingerprint conversation of the lock screen runs in a process of
++    // its own, without the session machinery below.
++    if (argc > 1 && strcmp(argv[1], DDM::FingerprintProtocol::kHelperArgument) == 0)
++        return DDM::runFingerprintHelper(argc, argv);
++
+     DDM::HelperApp app(argc, argv);
+     return app.exec();
+ }
