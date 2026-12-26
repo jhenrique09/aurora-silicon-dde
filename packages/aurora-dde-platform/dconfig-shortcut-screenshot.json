@@ -1,0 +1,12 @@
+{
+  "magic": "dsg.config.override",
+  "version": "1.0",
+  "contents": {
+    "hotkeys": {
+      "value": [
+        "Print",
+        "Meta+Shift+S"
+      ]
+    }
+  }
+}

@@ -1,0 +1,12 @@
+{
+  "magic": "dsg.config.override",
+  "version": "1.0",
+  "contents": {
+    "linePowerPressPowerButton": {
+      "value": 1
+    },
+    "batteryPressPowerButton": {
+      "value": 1
+    }
+  }
+}

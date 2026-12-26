@@ -1,0 +1,37 @@
+#!/usr/bin/sh
+# SPDX-License-Identifier: MIT
+#
+# Write an environment file that points wlroots at the Apple GPU render node.
+#
+#   render-node-env FILE
+#
+# FILE gets one line, WLR_RENDER_DRM_DEVICE=/dev/dri/renderDNNN, when a render
+# node driven by the Apple GPU driver exists. Otherwise FILE is removed, so a
+# unit that reads it with "EnvironmentFile=-FILE" starts without the variable.
+# The helper always exits 0: it must never keep the compositor from starting.
+#
+# The driver names are the ones Aurora's 62-aurora-gpu-render-only.rules
+# matches (drm/asahi as packaged by Aurora, and drm/aurora), plus the name the
+# upstream Asahi driver registers.
+
+out=${1:?usage: render-node-env FILE}
+sysfs=${AURORA_DDE_SYSFS:-/sys}
+dev=${AURORA_DDE_DEV:-/dev}
+
+rm -f "$out"
+
+for node in "$sysfs"/class/drm/renderD*; do
+    [ -e "$node/device/driver" ] || continue
+    driver=$(basename "$(readlink -f "$node/device/driver")")
+    case "$driver" in
+        aurora|aurora-g15|aurora-g16|aurora-g18|drm_aurora|asahi) ;;
+        *) continue ;;
+    esac
+    path="$dev/dri/${node##*/}"
+    [ -c "$path" ] || continue
+    mkdir -p "$(dirname "$out")" || exit 0
+    printf 'WLR_RENDER_DRM_DEVICE=%s\n' "$path" > "$out.tmp" && mv -f "$out.tmp" "$out"
+    exit 0
+done
+
+exit 0
