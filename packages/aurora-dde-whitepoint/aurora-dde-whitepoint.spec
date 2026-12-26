@@ -1,7 +1,7 @@
 %bcond check 1
 
 Name:           aurora-dde-whitepoint
-Version:        0.1.0
+Version:        0.2.0
 Release:        1%{?dist}
 Summary:        Screen white point that follows the ambient light, for Treeland
 # The service and the ambient white point policy (taken from the Aurora
@@ -45,6 +45,9 @@ the display settings.
 It needs a Treeland that offers treeland_output_white_point_manager_v1;
 without it the service stays idle and does not touch the sensor.
 
+It is off by default: "aurora-dde-whitepoint enable" turns it on for the
+user who runs it.
+
 %prep
 %autosetup
 
@@ -78,5 +81,9 @@ without it the service stays idle and does not touch the sensor.
 %{_userpresetdir}/80-%{name}.preset
 
 %changelog
+* Sat Dec 26 2026 aurora-silicon-dde <noreply@invalid> - 0.2.0-1
+- The ambient white point is off until "aurora-dde-whitepoint enable": the
+  desktop has no switch for it. A setting that was written stays as it is.
+
 * Sat Dec 26 2026 aurora-silicon-dde <noreply@invalid> - 0.1.0-1
 - Initial package.

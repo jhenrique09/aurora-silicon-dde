@@ -92,13 +92,13 @@ void makeDirectories(const std::string &path)
     mkdir(path.c_str(), 0700);
 }
 
-// On unless the file says "enabled=false", like Aurora's AmbientWhitePoint
-// setting of KWin, which defaults to true.
+// Off until the file says "enabled=true": the desktop has no switch for it
+// yet, so the user turns it on with "aurora-dde-whitepoint enable".
 bool readEnabled()
 {
     std::ifstream file(configFile());
     std::string line;
-    bool enabled = true;
+    bool enabled = false;
     while (std::getline(file, line)) {
         if (line.rfind("enabled=", 0) == 0) {
             const std::string value = line.substr(8);
@@ -145,7 +145,7 @@ struct Daemon
     std::string iioDirectory = "/sys/bus/iio/devices";
 
     // Policy
-    bool enabled = true;
+    bool enabled = false;
     AmbientPolicy policy;
     int tickTimer = -1;
     int stepTimer = -1;
@@ -732,7 +732,7 @@ int usage(FILE *stream, int exitCode)
                  "\n"
                  "Commands:\n"
                  "  run [--verbose]  run the service (default; started by the user unit)\n"
-                 "  enable           turn the ambient white point on\n"
+                 "  enable           turn the ambient white point on (it is off by default)\n"
                  "  disable          turn it off; the screens fade back within 2 s\n"
                  "  status           show the setting and what the service is doing\n",
                  programName);

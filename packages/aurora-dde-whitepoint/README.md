@@ -63,16 +63,18 @@ service stops or crashes, Treeland drops the white point with the connection.
 
 ## Usage
 
-The user unit is enabled by a preset and starts with the graphical session.
+The ambient white point is off by default. The user unit is enabled by a
+preset and starts with the graphical session, but it stays idle until the
+feature is turned on:
 
 ```
+aurora-dde-whitepoint enable     # turn it on, for this user
 aurora-dde-whitepoint status     # setting, sensor readings, white point in use
 aurora-dde-whitepoint disable    # the screens fade back to neutral within 2 s
-aurora-dde-whitepoint enable
 ```
 
 `enable` and `disable` write `~/.config/aurora-dde-whitepoint/config`
-(`enabled=true` or `enabled=false`; on when the file is missing). The running
+(`enabled=true` or `enabled=false`; off when the file is missing). The running
 service picks the change up at once. While disabled it holds no claim on the
 sensor.
 

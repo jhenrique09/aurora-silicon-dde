@@ -64,7 +64,7 @@ class World:
     """A system bus, a sensor, a compositor and the service."""
 
     def __init__(self, lux=300.0, kelvin=3000.0, colour_channel=True,
-                 compositor_args=(), sensor=True):
+                 compositor_args=(), sensor=True, enabled=True):
         self.dir = tempfile.mkdtemp(prefix="whitepoint-test-")
         self.processes = []
         self.service = None
@@ -74,6 +74,12 @@ class World:
         self.env["HOME"] = self.dir
         self.env["WAYLAND_DISPLAY"] = "whitepoint-test"
         os.mkdir(self.env["XDG_RUNTIME_DIR"], 0o700)
+        if enabled:
+            # The feature is off until the user turns it on.
+            directory = os.path.join(self.env["XDG_CONFIG_HOME"], "aurora-dde-whitepoint")
+            os.makedirs(directory)
+            with open(os.path.join(directory, "config"), "w") as file:
+                file.write("enabled=true\n")
 
         iio = os.path.join(self.dir, "iio")
         os.makedirs(os.path.join(iio, "iio:device0"))
@@ -251,6 +257,21 @@ class ServiceTest(unittest.TestCase):
         self.assertEqual(world.calls("ReleaseLight"), 2)
         self.assertEqual(world.status(), {})
         self.assertIn("service: not running", world.cli("status"))
+
+    def test_off_until_the_user_turns_it_on(self):
+        """Without a setting the service is idle under warm light."""
+        world = self.world(lux=300.0, kelvin=3000.0, enabled=False)
+        self.assertIn("setting: disabled", world.cli("status"))
+        world.start_service()
+        wait_for(lambda: world.status().get("sensor_claimed") == "false", 5, "the status")
+        time.sleep(2.5)
+        self.assertEqual(world.calls("ClaimLight"), 0)
+        self.assertEqual(world.temperatures(), [])
+
+        self.assertIn("enabled", world.cli("enable"))
+        wait_for(lambda: world.calls("ClaimLight") == 1, 2, "the claim")
+        wait_for(lambda: world.last_request() == "set %d" % WARMEST, 6, "the warm limit")
+        self.assertIn("setting: enabled", world.cli("status"))
 
     def test_neutral_light_sets_nothing(self):
         world = self.world(lux=400.0, kelvin=6500.0)
