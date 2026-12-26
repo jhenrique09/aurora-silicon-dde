@@ -1,0 +1,59 @@
+name: Install report
+description: You followed one of the install guides, on any Mac. It worked, or it stopped at a step.
+labels: [install-report, needs-triage]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Two steps of the guides were never run on a Mac: removing KDE, and the clean install on the Fedora minimal profile. And everything was tested on a single model. A short report of how it went for you, good or bad, is what makes the guides trustworthy.
+
+  - type: dropdown
+    id: guide
+    attributes:
+      label: Guide
+      options:
+        - Install over the KDE image, then remove KDE
+        - Clean install on the Fedora minimal profile
+    validations:
+      required: true
+
+  - type: input
+    id: mac
+    attributes:
+      label: Mac
+      description: Model and chip.
+      placeholder: MacBook Air 13-inch 2022, Apple M2
+    validations:
+      required: true
+
+  - type: dropdown
+    id: result
+    attributes:
+      label: Result
+      options:
+        - Every step worked
+        - It worked after a change to a step (say which below)
+        - It stopped at a step
+    validations:
+      required: true
+
+  - type: textarea
+    id: steps
+    attributes:
+      label: What happened
+      description: The step where something differed from the guide, what dnf or the screen showed, and what you did. For the removal of KDE, the "Transaction Summary" of dnf is useful.
+    validations:
+      required: true
+
+  - type: textarea
+    id: works
+    attributes:
+      label: What works afterwards
+      description: Brightness, sound, the notch, Touch ID, an external display, sleep. Whatever you tried.
+
+  - type: textarea
+    id: versions
+    attributes:
+      label: Package versions
+      description: "The output of: rpm -q treeland ddm dde-control-center dde-daemon dde-services kernel-aurora"
+      render: text

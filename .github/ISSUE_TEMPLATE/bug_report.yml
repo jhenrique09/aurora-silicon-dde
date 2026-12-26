@@ -1,0 +1,91 @@
+name: Bug report
+description: Something on an Aurora system does not work under DDE as the documentation says it should.
+labels: [bug, needs-triage]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thank you for taking the time to report this. This project has been tested on one Mac, so a report from another one is worth a lot.
+
+        **Before you paste a log:** it carries your user name and host name. Replace them if you mind.
+
+        Is it a security problem? Do not open an issue: use [a private report](https://github.com/jhenrique09/aurora-silicon-dde/security/advisories/new) instead.
+
+  - type: checkboxes
+    id: preflight
+    attributes:
+      label: Before you report
+      options:
+        - label: I searched the existing issues, open and closed, and this is not one of them.
+          required: true
+        - label: The system is up to date (`sudo dnf upgrade --refresh`) and was rebooted since.
+          required: true
+        - label: I read [Getting started](https://github.com/jhenrique09/aurora-silicon-dde/blob/main/docs/GETTING_STARTED.md), including "If the desktop does not come up".
+          required: true
+
+  - type: dropdown
+    id: path
+    attributes:
+      label: How DDE was installed
+      options:
+        - Over the KDE image, Plasma still installed
+        - Over the KDE image, KDE removed
+        - Clean, on the Fedora minimal profile
+        - Another way (say how below)
+    validations:
+      required: true
+
+  - type: input
+    id: mac
+    attributes:
+      label: Mac
+      description: Model and chip.
+      placeholder: MacBook Pro 16-inch 2021, Apple M1 Max
+    validations:
+      required: true
+
+  - type: textarea
+    id: versions
+    attributes:
+      label: Package versions
+      description: "The output of: rpm -q treeland ddm dde-control-center dde-daemon dde-services kernel-aurora"
+      render: text
+    validations:
+      required: true
+
+  - type: dropdown
+    id: plasma
+    attributes:
+      label: Does it also happen in a Plasma session?
+      description: If it does, it is likely a problem of Aurora and not of DDE.
+      options:
+        - "No, only under DDE"
+        - "Yes, under Plasma too"
+        - I have no Plasma session to compare with
+    validations:
+      required: true
+
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened
+      description: What you did, what you expected, and what happened instead.
+      placeholder: |
+        1. Connected an external display over USB-C
+        2. Opened the Control Center, Display
+        3. The second monitor is listed twice
+    validations:
+      required: true
+
+  - type: textarea
+    id: log
+    attributes:
+      label: Log
+      description: "For the desktop or the login screen: journalctl -b -u ddm -u treeland -u dde-seatd --no-pager | tail -100. Attach the file if it is long."
+      render: text
+
+  - type: textarea
+    id: more
+    attributes:
+      label: Anything else
+      description: Screenshots, whether it worked before, what you already tried.

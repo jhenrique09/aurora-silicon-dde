@@ -1,0 +1,28 @@
+name: Feature request
+description: Something DDE could do on this hardware that it does not do yet.
+labels: [enhancement, needs-triage]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        This project is a thin layer: it carries what DDE needs to work on Apple Silicon with Aurora, and sends each fix to where it belongs. A feature for DDE in general is better asked of [Deepin](https://github.com/linuxdeepin) or the [Fedora Remix DDE](https://github.com/Fedora-Remix-DDE/issue-center).
+
+  - type: textarea
+    id: problem
+    attributes:
+      label: The problem
+      description: What you want to do and cannot. If Aurora's KDE or GNOME does it, say how it behaves there.
+    validations:
+      required: true
+
+  - type: textarea
+    id: proposal
+    attributes:
+      label: What you propose
+      description: How it could work. Pointers to the code of DDE or of Aurora help.
+
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives
+      description: Other ways to get there that you considered.

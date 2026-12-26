@@ -1,0 +1,26 @@
+name: Question
+description: Installing or using DDE on an Aurora system, when you are not sure it is a bug.
+labels: [question]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        [Getting started](https://github.com/jhenrique09/aurora-silicon-dde/blob/main/docs/GETTING_STARTED.md) and the two install guides answer most questions about installing, updating and removing. [SUPPORT.md](https://github.com/jhenrique09/aurora-silicon-dde/blob/main/SUPPORT.md) says which questions belong to Aurora, the Fedora Remix DDE or Deepin.
+
+  - type: textarea
+    id: question
+    attributes:
+      label: Your question
+    validations:
+      required: true
+
+  - type: input
+    id: mac
+    attributes:
+      label: Mac
+      description: Model and chip, if it matters for the question.
+
+  - type: textarea
+    id: tried
+    attributes:
+      label: What you already tried or read

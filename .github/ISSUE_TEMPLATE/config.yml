@@ -1,0 +1,11 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Security vulnerability
+    url: https://github.com/jhenrique09/aurora-silicon-dde/security/advisories/new
+    about: Report it privately. Please do not open a public issue.
+  - name: The kernel, the GPU driver, Wi-Fi, suspend, the installer
+    url: https://github.com/aurora-silicon
+    about: Hardware problems that also happen under Aurora's KDE or GNOME belong to Aurora.
+  - name: DDE problems that are not about the hardware
+    url: https://github.com/Fedora-Remix-DDE/issue-center
+    about: Packages this project does not change are the Fedora Remix DDE's.
