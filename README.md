@@ -39,7 +39,7 @@ and nothing was built for x86_64.
 | Keyboard | Mission Control key opens the multitasking view; screenshot keys |
 | Vulkan renderer | In use, turned on by hand with a drop-in for `treeland.service` that names the render node of the GPU. `aurora-dde-platform-vulkan` does the same and looks the node up at every start; it was built and not installed |
 | Force Touch trackpad settings | Packages installed. This Mac has a trackpad the settings do not apply to, so the page stays hidden and only that was checked |
-| Camera in Firefox | Fixed by the rebuilt `aurora-camera-denoise`. On the test machine the fixed script is in use as a user override; the package itself was built and not installed |
+| Camera in Firefox | Fixed by the rebuilt `aurora-camera-denoise`, which is installed |
 
 There is no installer image and no package repository yet. See
 [docs/install.md](docs/install.md) for what installing it takes today.
