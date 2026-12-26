@@ -133,7 +133,7 @@ The patches are described in the README of each package.
 | [dde-polkit-agent](packages/dde-polkit-agent/README.md) | `6.0.25-3.aurora1` | Fingerprint reader messages in the authentication dialog | Not yet |
 | [dde-services](packages/dde-services/README.md) | `6.3.2-0.1.20261225gitfa9f2bf.aurora1` | Brightness keys and power saving brightness on Treeland | [linuxdeepin/dde-services#260](https://github.com/linuxdeepin/dde-services/pull/260), [Fedora-Remix-DDE/Deepin-Desktop-Environment#3](https://github.com/Fedora-Remix-DDE/Deepin-Desktop-Environment/pull/3) |
 | [deepin-screen-recorder](packages/deepin-screen-recorder/README.md) | `6.7.4-4.aurora2` | Recording on Treeland: start from the dock, encoder without libx264, stop from the dock timer, system audio | [Fedora-Remix-DDE/Deepin-Desktop-Environment#3](https://github.com/Fedora-Remix-DDE/Deepin-Desktop-Environment/pull/3). One patch is an upstream backport |
-| [deepin-system-monitor](packages/deepin-system-monitor/README.md) | `6.5.53-1.aurora1` | Sensors page and CPU temperature | Not yet |
+| [deepin-system-monitor](packages/deepin-system-monitor/README.md) | `6.5.53-1.aurora2` | Sensors page and CPU temperature | Not yet |
 | [deepin-terminal](packages/deepin-terminal/README.md) | `6.5.43-3` | Color schemes missing from the package (spec only) | [Fedora-Remix-DDE/Deepin-Desktop-Environment#2](https://github.com/Fedora-Remix-DDE/Deepin-Desktop-Environment/pull/2) |
 
 Most of these fixes are not specific to Apple hardware. A package leaves
