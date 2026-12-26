@@ -6,7 +6,7 @@ and how to build them.
 
 ## Aurora Silicon DDE changes
 
-Packaged as `deepin-system-monitor 6.5.53-1.aurora1`. A Sensors page (hwmon chips and the Apple AGX GPU) and the CPU temperature on the CPU page.
+Packaged as `deepin-system-monitor 6.5.53-1.aurora2`. A Sensors page (hwmon chips and the Apple AGX GPU) and the CPU temperature on the CPU page.
 
 ### Patch1: [`aurora-0001-sensors-show-hardware-sensors-and-cpu-temperature.patch`](aurora-0001-sensors-show-hardware-sensors-and-cpu-temperature.patch)
 

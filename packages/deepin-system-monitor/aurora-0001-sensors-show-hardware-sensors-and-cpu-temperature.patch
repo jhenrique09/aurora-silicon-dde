@@ -9,14 +9,17 @@ Read the hwmon chips from sysfs and show them:
 
 - the CPU page has the temperature of the CPU in the cell of its
   summary table that was empty.  It is the hottest of the sensors that
-  belong to the CPU: the package of coretemp, Tctl of k10temp, the core
-  and cluster sensors of the SMC of Apple silicon (macsmc_hwmon), and
-  the "cpu thermal" zone of device tree platforms.
+  belong to the CPU: the package of coretemp, Tdie of k10temp or its
+  Tctl on the parts that have no Tdie, the core and cluster sensors of
+  the SMC of Apple silicon (macsmc_hwmon), and the "cpu thermal" zone
+  of device tree platforms.
 - a new "Sensors" page, reached from the menu of the detail pages like
   the others, lists the fans, power, temperature, voltage and current
-  channels of every chip.  A channel is named by its label; the chip,
-  and the device when the chip appears more than once, name the ones
-  without a label.  The entry is hidden on a machine with no sensor.
+  channels of every chip.  A channel is named by its label, or by the
+  chip when it has none.  Where that gives the same name twice, the
+  chip, the device (two NVMe drives) or the channel number is added,
+  whichever tells them apart.  The entry is hidden on a machine with
+  no sensor.
 
 The Sensors page also has the GPU of Apple silicon (AGX, drivers asahi,
 aurora and drm_aurora): its model, from the compatible string of the
@@ -38,13 +41,13 @@ parsing is tested with samples in the format the driver writes.
  .../gui/cpu_summary_view_widget.h                 |  11 +
  .../gui/detail_view_stacked_widget.cpp            |  31 +
  .../gui/detail_view_stacked_widget.h              |   2 +
- .../gui/sensor_detail_view_widget.cpp             | 254 +++++++
+ .../gui/sensor_detail_view_widget.cpp             | 254 ++++++
  .../gui/sensor_detail_view_widget.h               |  97 +++
- .../system/hwmon_sensors.cpp                      | 571 ++++++++++++++++
- deepin-system-monitor-main/system/hwmon_sensors.h | 133 ++++
+ .../system/hwmon_sensors.cpp                      | 605 ++++++++++++++
+ deepin-system-monitor-main/system/hwmon_sensors.h | 133 +++
  tests/CMakeLists.txt                              |   7 +
- .../system/ut_hwmon_sensors.cpp                   | 723 ++++++++++++++++++++
- 11 files changed, 1849 insertions(+)
+ .../system/ut_hwmon_sensors.cpp                   | 846 ++++++++++++++++++++
+ 11 files changed, 2006 insertions(+)
 
 diff --git a/deepin-system-monitor-main/CMakeLists.txt b/deepin-system-monitor-main/CMakeLists.txt
 index 1ebe14f..b87171a 100644
@@ -645,10 +648,10 @@ index 0000000..aae1c44
 +#endif // SENSOR_DETAIL_VIEW_WIDGET_H
 diff --git a/deepin-system-monitor-main/system/hwmon_sensors.cpp b/deepin-system-monitor-main/system/hwmon_sensors.cpp
 new file mode 100644
-index 0000000..3cc1e51
+index 0000000..b7678c6
 --- /dev/null
 +++ b/deepin-system-monitor-main/system/hwmon_sensors.cpp
-@@ -0,0 +1,571 @@
+@@ -0,0 +1,605 @@
 +// SPDX-FileCopyrightText: 2026 aurora-silicon-dde contributors
 +//
 +// SPDX-License-Identifier: GPL-3.0-or-later
@@ -735,12 +738,18 @@ index 0000000..3cc1e51
 +        return 0;
 +    }
 +
-+    // AMD, Documentation/hwmon/k10temp.rst
++    // AMD, Documentation/hwmon/k10temp.rst. Tctl is the figure the fans are
++    // driven by. The parts where it is the die temperature plus an offset,
++    // of 10 to 27 degrees, also have Tdie, which is the temperature itself.
++    // The driver labels the channels of Zen parts only; older ones have a
++    // lone temp1.
 +    if (sensor.chip == QLatin1String("k10temp")) {
-+        if (label == QLatin1String("Tctl"))
-+            return 1;
 +        if (label == QLatin1String("Tdie"))
++            return 1;
++        if (label == QLatin1String("Tctl"))
 +            return 2;
++        if (label.isEmpty() && sensor.index == 1)
++            return 3;
 +        return 0;
 +    }
 +
@@ -902,22 +911,50 @@ index 0000000..3cc1e51
 +            sensor.displayName = QStringLiteral("%1 %2").arg(sensor.chip, sensor.label);
 +    }
 +
-+    // same name twice: tell the chips apart
-+    auto count = countNames();
-+    for (HwmonSensor &sensor : m_sensors) {
-+        if (count.value(qMakePair(int(sensor.type), sensor.displayName)) < 2)
-+            continue;
-+        const QString &detail = hasOwnLabel(sensor) ? sensor.chip : sensor.device;
-+        if (!detail.isEmpty())
-+            sensor.displayName = QStringLiteral("%1 (%2)").arg(sensor.displayName, detail);
-+    }
++    // Same name twice: add what tells the sensors apart. The chip does for
++    // a label that two different chips use, the device for two chips of the
++    // same name (two NVMe drives), the channel number for the channels of
++    // one chip. The hwmon number changes from boot to boot and is only for
++    // chips that have nothing else.
++    enum Detail { Chip, Device, Channel, HwmonNumber };
++    auto detailOf = [](const HwmonSensor &sensor, Detail detail) {
++        switch (detail) {
++        case Chip:
++            return sensor.chip;
++        case Device:
++            return sensor.device;
++        case Channel:
++            return QString::number(sensor.index);
++        case HwmonNumber:
++            break;
++        }
++        return sensor.valuePath.section('/', -2, -2);
++    };
 +
-+    // still the same: channels without a label of one chip
-+    count = countNames();
-+    for (HwmonSensor &sensor : m_sensors) {
-+        if (count.value(qMakePair(int(sensor.type), sensor.displayName)) < 2)
-+            continue;
-+        sensor.displayName = QStringLiteral("%1 #%2").arg(sensor.displayName).arg(sensor.index);
++    for (const Detail detail : {Chip, Device, Channel, HwmonNumber}) {
++        QHash<QPair<int, QString>, QStringList> details;
++        for (const HwmonSensor &sensor : std::as_const(m_sensors)) {
++            QStringList &values = details[qMakePair(int(sensor.type), sensor.displayName)];
++            const QString value = detailOf(sensor, detail);
++            if (!values.contains(value))
++                values.append(value);
++        }
++
++        const auto count = countNames();
++        for (HwmonSensor &sensor : m_sensors) {
++            const auto key = qMakePair(int(sensor.type), sensor.displayName);
++            // nothing to tell apart, or a detail all of them share
++            if (count.value(key) < 2 || details.value(key).size() < 2)
++                continue;
++            // the chip already is the name of a sensor without a label
++            if (detail == Chip && !hasOwnLabel(sensor))
++                continue;
++            const QString value = detailOf(sensor, detail);
++            if (value.isEmpty())
++                continue;
++            const QString pattern = detail == Channel ? QStringLiteral("%1 #%2") : QStringLiteral("%1 (%2)");
++            sensor.displayName = pattern.arg(sensor.displayName, value);
++        }
 +    }
 +}
 +
@@ -1407,10 +1444,10 @@ index 7eb8673..e5a0250 100644
  # --- APPENDED (remove-dmidecode refactor task, no existing lines changed) ----
 diff --git a/tests/deepin-system-monitor-main/system/ut_hwmon_sensors.cpp b/tests/deepin-system-monitor-main/system/ut_hwmon_sensors.cpp
 new file mode 100644
-index 0000000..2e46156
+index 0000000..33791df
 --- /dev/null
 +++ b/tests/deepin-system-monitor-main/system/ut_hwmon_sensors.cpp
-@@ -0,0 +1,723 @@
+@@ -0,0 +1,846 @@
 +// SPDX-FileCopyrightText: 2026 aurora-silicon-dde contributors
 +//
 +// SPDX-License-Identifier: GPL-3.0-or-later
@@ -1708,6 +1745,14 @@ index 0000000..2e46156
 +            write(base + "_label", label + '\n');
 +    }
 +
++    // the hwmonN/device link of a chip
++    void linkDevice(int number, const QString &device)
++    {
++        const QString target = root() + "/devices/" + device;
++        ASSERT_TRUE(QDir().mkpath(target));
++        ASSERT_TRUE(QFile::link(target, root() + QStringLiteral("/class/hwmon/hwmon%1/device").arg(number)));
++    }
++
 +    static const HwmonSensor *find(const HwmonSensors &sensors, HwmonSensor::Type type, const QString &displayName)
 +    {
 +        for (const HwmonSensor &sensor : sensors.sensors()) {
@@ -1925,7 +1970,8 @@ index 0000000..2e46156
 +
 +TEST_F(UT_HwmonSensors, cpuTemperatureAmd)
 +{
-+    // Documentation/hwmon/k10temp.rst
++    // Documentation/hwmon/k10temp.rst: a part whose Tctl carries an offset,
++    // here the 10 degrees of a Ryzen 7 2700X, has the die temperature too
 +    writeChip(0, "k10temp");
 +    writeChannel(0, "temp1", "51250", "Tctl");
 +    writeChannel(0, "temp2", "41250", "Tdie");
@@ -1937,7 +1983,39 @@ index 0000000..2e46156
 +
 +    double celsius = 0;
 +    ASSERT_TRUE(sensors.cpuTemperature(celsius));
-+    EXPECT_DOUBLE_EQ(celsius, 51.25);
++    EXPECT_DOUBLE_EQ(celsius, 41.25);
++}
++
++TEST_F(UT_HwmonSensors, cpuTemperatureAmdWithoutTdie)
++{
++    // most Zen parts: no offset, so the driver has no Tdie channel
++    writeChip(0, "k10temp");
++    writeChannel(0, "temp1", "47375", "Tctl");
++    writeChannel(0, "temp3", "52000", "Tccd1");
++    writeChannel(0, "temp4", "44500", "Tccd2");
++
++    HwmonSensors sensors(root());
++    sensors.scan();
++    sensors.refresh();
++
++    double celsius = 0;
++    ASSERT_TRUE(sensors.cpuTemperature(celsius));
++    EXPECT_DOUBLE_EQ(celsius, 47.375);
++}
++
++TEST_F(UT_HwmonSensors, cpuTemperatureAmdBeforeZen)
++{
++    // the driver labels the channels of Zen parts only
++    writeChip(0, "k10temp");
++    writeChannel(0, "temp1", "38500");
++
++    HwmonSensors sensors(root());
++    sensors.scan();
++    sensors.refresh();
++
++    double celsius = 0;
++    ASSERT_TRUE(sensors.cpuTemperature(celsius));
++    EXPECT_DOUBLE_EQ(celsius, 38.5);
 +}
 +
 +TEST_F(UT_HwmonSensors, noCpuSensor)
@@ -1986,6 +2064,88 @@ index 0000000..2e46156
 +    ASSERT_EQ(power.size(), 2);
 +    EXPECT_DOUBLE_EQ(power.at(0).value, 12.5);
 +    EXPECT_DOUBLE_EQ(power.at(1).value, 2.0);
++}
++
++TEST_F(UT_HwmonSensors, chipsOfTheSameName)
++{
++    // two NVMe drives, each with a lone label
++    writeChip(0, "nvme");
++    writeChannel(0, "temp1", "36850", "Composite");
++    linkDevice(0, "nvme0");
++    writeChip(1, "nvme");
++    writeChannel(1, "temp1", "41850", "Composite");
++    linkDevice(1, "nvme1");
++
++    // two processors: the same labels in two chips of the same name
++    writeChip(2, "coretemp");
++    writeChannel(2, "temp1", "50000", "Package id 0");
++    writeChannel(2, "temp2", "48000", "Core 0");
++    linkDevice(2, "coretemp.0");
++    writeChip(3, "coretemp");
++    writeChannel(3, "temp1", "52000", "Package id 1");
++    writeChannel(3, "temp2", "49000", "Core 0");
++    linkDevice(3, "coretemp.1");
++
++    // the same label in chips of different names
++    writeChip(4, "amdgpu");
++    writeChannel(4, "temp1", "45000", "edge");
++    writeChannel(4, "temp2", "46000", "junction");
++    linkDevice(4, "0000:03:00.0");
++    writeChip(5, "nouveau");
++    writeChannel(5, "temp1", "47000", "edge");
++    writeChannel(5, "temp2", "48000", "junction");
++    linkDevice(5, "0000:04:00.0");
++
++    HwmonSensors sensors(root());
++    sensors.scan();
++    sensors.refresh();
++
++    const HwmonSensor *first = find(sensors, HwmonSensor::Temperature, "nvme Composite (nvme0)");
++    ASSERT_NE(first, nullptr);
++    EXPECT_DOUBLE_EQ(first->value, 36.85);
++    const HwmonSensor *second = find(sensors, HwmonSensor::Temperature, "nvme Composite (nvme1)");
++    ASSERT_NE(second, nullptr);
++    EXPECT_DOUBLE_EQ(second->value, 41.85);
++
++    EXPECT_NE(find(sensors, HwmonSensor::Temperature, "Package id 0"), nullptr);
++    EXPECT_NE(find(sensors, HwmonSensor::Temperature, "Package id 1"), nullptr);
++    EXPECT_NE(find(sensors, HwmonSensor::Temperature, "Core 0 (coretemp.0)"), nullptr);
++    EXPECT_NE(find(sensors, HwmonSensor::Temperature, "Core 0 (coretemp.1)"), nullptr);
++
++    EXPECT_NE(find(sensors, HwmonSensor::Temperature, "edge (amdgpu)"), nullptr);
++    EXPECT_NE(find(sensors, HwmonSensor::Temperature, "edge (nouveau)"), nullptr);
++    EXPECT_NE(find(sensors, HwmonSensor::Temperature, "junction (amdgpu)"), nullptr);
++
++    for (const HwmonSensor &a : sensors.sensors()) {
++        for (const HwmonSensor &b : sensors.sensors()) {
++            if (&a != &b && a.type == b.type) {
++                EXPECT_NE(a.displayName, b.displayName) << qPrintable(a.valuePath);
++            }
++        }
++    }
++}
++
++TEST_F(UT_HwmonSensors, chipsOfTheSameNameWithoutDevice)
++{
++    // nothing but the hwmon number tells these apart
++    writeChip(3, "nvme");
++    writeChannel(3, "temp1", "36850", "Composite");
++    writeChip(7, "nvme");
++    writeChannel(7, "temp1", "41850", "Composite");
++
++    // the device is the same: only the channel number is added
++    writeChip(8, "nct6775");
++    writeChannel(8, "temp1", "30000");
++    writeChannel(8, "temp2", "31000");
++    linkDevice(8, "nct6775.656");
++
++    HwmonSensors sensors(root());
++    sensors.scan();
++
++    EXPECT_NE(find(sensors, HwmonSensor::Temperature, "nvme Composite (hwmon3)"), nullptr);
++    EXPECT_NE(find(sensors, HwmonSensor::Temperature, "nvme Composite (hwmon7)"), nullptr);
++    EXPECT_NE(find(sensors, HwmonSensor::Temperature, "nct6775 #1"), nullptr);
++    EXPECT_NE(find(sensors, HwmonSensor::Temperature, "nct6775 #2"), nullptr);
 +}
 +
 +TEST_F(UT_HwmonSensors, parseAgxStatsQualified)

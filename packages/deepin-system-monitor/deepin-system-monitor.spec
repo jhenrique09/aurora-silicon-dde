@@ -1,6 +1,6 @@
 Name:           deepin-system-monitor
 Version:        6.5.53
-Release:        1%{?dist}.aurora1
+Release:        1%{?dist}.aurora2
 Summary:        System monitor for the Deepin desktop environment
 
 License:        GPL-3.0-or-later AND MIT AND LGPL-3.0-or-later
@@ -106,6 +106,11 @@ system load in the panel.
 %{_datadir}/polkit-1/actions/org.deepin.deepin-system-monitor-system-server.policy
 
 %changelog
+* Sat Dec 26 2026 aurora-silicon-dde <noreply@invalid> - 6.5.53-1.aurora2
+- CPU temperature of k10temp: prefer Tdie to Tctl, which carries an offset
+  on the parts that have both, and take the lone temp1 of parts before Zen.
+- Sensors page: tell two chips of the same name apart by their device.
+
 * Sat Dec 26 2026 aurora-silicon-dde <noreply@invalid> - 6.5.53-1.aurora1
 - Show the hardware sensors (hwmon): CPU temperature on the CPU page and a
   Sensors page with fans, power, temperatures, voltages, currents and the
