@@ -105,7 +105,7 @@ What to check, and where:
 | Night light | Control Center, Display. It works on the built-in display through the colour matrix of the CRTC |
 | A second display | Control Center, Display: the monitors have readable names, Identify labels them, and the main screen can be chosen |
 | Mission Control key (F3) | Opens the multitasking view |
-| Screenshot | Print opens the screenshot tool |
+| Screenshot | Print, or Super+Shift+S, opens the screenshot tool |
 | Power button | A press suspends the Mac, as on Aurora's Plasma. The button is the Touch ID sensor |
 | Screen recorder | Starts from the dock and from the tray; stop it from the timer in the dock |
 
@@ -119,9 +119,9 @@ What to check, and where:
    sudo authselect enable-feature with-fingerprint
    ```
 
-2. Enrol a finger in the Control Center: Accounts, your account, Login
-   methods, Biometric authentication, Fingerprint, add. Choose the finger on
-   the drawing of the hands; the reader holds three fingerprints for all
+2. Enrol a finger in the Control Center, under Accounts: in the login
+   methods of your account, add a fingerprint. Choose the finger on the
+   drawing of the hands; the reader holds three fingerprints for all
    accounts together.
 
 3. Use it:
