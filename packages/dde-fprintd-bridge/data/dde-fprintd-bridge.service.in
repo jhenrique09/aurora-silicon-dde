@@ -1,0 +1,41 @@
+[Unit]
+Description=DDE fingerprint enrollment bridge to fprintd
+
+[Service]
+Type=dbus
+BusName=org.deepin.dde.Authenticate1
+ExecStart=@libexecdir@/dde-fprintd-bridge
+# On stop it finishes the requests in flight, for five seconds at most.
+TimeoutStopSec=15
+
+# The bridge needs to be uid 0 for fprintd to let it act for other users,
+# and nothing else: it only talks to the system bus and keeps the names of
+# the fingerprints under /var/lib/dde-fprintd-bridge.
+StateDirectory=dde-fprintd-bridge
+StateDirectoryMode=0700
+UMask=0077
+
+CapabilityBoundingSet=
+AmbientCapabilities=
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+PrivateDevices=true
+PrivateNetwork=true
+RestrictAddressFamilies=AF_UNIX
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectKernelLogs=true
+ProtectControlGroups=true
+ProtectClock=true
+ProtectHostname=true
+ProtectProc=invisible
+ProcSubset=pid
+RestrictNamespaces=true
+RestrictRealtime=true
+RestrictSUIDSGID=true
+LockPersonality=true
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged @resources

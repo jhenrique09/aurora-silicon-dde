@@ -1,0 +1,5 @@
+[D-BUS Service]
+Name=org.deepin.dde.Authenticate1
+Exec=/bin/false
+User=root
+SystemdService=dde-fprintd-bridge.service

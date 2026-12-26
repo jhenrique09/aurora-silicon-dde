@@ -1,0 +1,1217 @@
+#!/usr/bin/python3 -I
+# SPDX-License-Identifier: GPL-3.0-or-later
+#
+# dde-fprintd-bridge: answer the fingerprint enrollment part of the DDE
+# authentication D-Bus API (org.deepin.dde.Authenticate1) by forwarding it
+# to fprintd.
+#
+# The Deepin Control Center manages fingerprints through the proprietary
+# deepin-authenticate service.  This bridge implements the subset of that
+# API the Control Center needs to list, enroll, rename and delete
+# fingerprints, on top of the standard net.reactivated.Fprint service.
+# Face and iris are reported as unavailable.  Nothing in here verifies a
+# fingerprint: authentication stays with pam_fprintd.
+#
+# Security model (the bridge runs as root on the system bus, so fprintd and
+# polkit would authorize anything it asks for; the checks fprintd would have
+# made on the original caller are therefore made here):
+#
+#   * The caller is identified by the bus (GetConnectionUnixUser).  A caller
+#     can only act on its own user name.  The one exception is uid 0, which
+#     may list or delete all fingerprints of any user (dde-system-daemon
+#     does that when an account is removed).
+#   * Claim(user, true) asks polkit, on behalf of the calling bus name and
+#     with user interaction allowed, for the same action fprintd requires
+#     to enroll or delete: net.reactivated.fprint.device.enroll.
+#   * Enroll, EnrollFinger, StopEnroll and DeleteFinger only work for the
+#     bus connection that holds the claim.  The claim ends when that connection goes away,
+#     when the enrollment finishes or is stopped, or after a period without
+#     activity.
+#   * Listing (used and free fingers) and renaming require net.reactivated.fprint.device.verify
+#     without user interaction, like fprintd does for listing.
+#   * Enrollment progress is sent only to the connection holding the claim.
+
+import argparse
+import json
+import logging
+import os
+import pwd
+import signal
+import sys
+import time
+import unicodedata
+import urllib.parse
+
+import gi
+
+gi.require_version("Gio", "2.0")
+gi.require_version("GLib", "2.0")
+from gi.repository import Gio, GLib  # noqa: E402
+
+try:  # GLib 2.80 moved the Unix helpers to their own namespace
+    gi.require_version("GLibUnix", "2.0")
+    from gi.repository import GLibUnix
+    unix_signal_add = GLibUnix.signal_add
+except (ValueError, ImportError):
+    unix_signal_add = GLib.unix_signal_add
+
+VERSION = "0.4.0"
+
+BUS_NAME = "org.deepin.dde.Authenticate1"
+ROOT_PATH = "/org/deepin/dde/Authenticate1"
+ROOT_IFACE = "org.deepin.dde.Authenticate1"
+FP_PATH = ROOT_PATH + "/Fingerprint"
+FP_IFACE = ROOT_IFACE + ".Fingerprint"
+CHARA_PATH = ROOT_PATH + "/CharaManger"
+CHARA_IFACE = ROOT_IFACE + ".CharaManger"
+
+DBUS_NAME = "org.freedesktop.DBus"
+DBUS_PATH = "/org/freedesktop/DBus"
+DBUS_IFACE = "org.freedesktop.DBus"
+PROPS_IFACE = "org.freedesktop.DBus.Properties"
+
+FPRINT_NAME = "net.reactivated.Fprint"
+FPRINT_MANAGER_PATH = "/net/reactivated/Fprint/Manager"
+FPRINT_MANAGER_IFACE = "net.reactivated.Fprint.Manager"
+FPRINT_DEVICE_IFACE = "net.reactivated.Fprint.Device"
+FPRINT_ERR = "net.reactivated.Fprint.Error."
+
+POLKIT_NAME = "org.freedesktop.PolicyKit1"
+POLKIT_PATH = "/org/freedesktop/PolicyKit1/Authority"
+POLKIT_IFACE = "org.freedesktop.PolicyKit1.Authority"
+# The polkit actions of fprintd itself, so that the administrator's policy
+# for fprintd applies to this bridge unchanged.
+ACTION_ENROLL = "net.reactivated.fprint.device.enroll"
+ACTION_VERIFY = "net.reactivated.fprint.device.verify"
+
+ERR_ACCESS_DENIED = "org.freedesktop.DBus.Error.AccessDenied"
+ERR_INVALID_ARGS = "org.freedesktop.DBus.Error.InvalidArgs"
+ERR_NOT_SUPPORTED = "org.freedesktop.DBus.Error.NotSupported"
+ERR_LIMITS = "org.freedesktop.DBus.Error.LimitsExceeded"
+ERR_FAILED = "org.freedesktop.DBus.Error.Failed"
+ERR_UNKNOWN_METHOD = "org.freedesktop.DBus.Error.UnknownMethod"
+
+# The interfaces as published by Deepin in go-dbus-factory
+# (system/org.deepin.dde.authenticate1), reduced to what is implemented or
+# what the Control Center connects to.  RenameFinger is not in that
+# description but is called by dde-control-center 6.x.  ListFreeFingers,
+# ListEnrolledFingers, EnrollFinger and GetMaxFingers are additions of this
+# bridge: the Deepin API has no way to say which finger is being, or was,
+# enrolled, or how many fit.  A client can tell that they are missing by the
+# UnknownMethod error, and use Enroll instead.
+INTROSPECTION_XML = """
+<node>
+  <interface name="org.deepin.dde.Authenticate1">
+    <method name="ResetLimits">
+      <arg name="username" type="s" direction="in"/>
+    </method>
+    <property name="SupportEncrypts" type="s" access="read"/>
+    <property name="FrameworkState" type="i" access="read"/>
+    <property name="SupportedFlags" type="i" access="read"/>
+  </interface>
+  <interface name="org.deepin.dde.Authenticate1.Fingerprint">
+    <method name="Claim">
+      <arg name="username" type="s" direction="in"/>
+      <arg name="claimed" type="b" direction="in"/>
+    </method>
+    <method name="Enroll">
+      <arg name="finger" type="s" direction="in"/>
+    </method>
+    <method name="ListFreeFingers">
+      <arg name="username" type="s" direction="in"/>
+      <arg name="fingers" type="as" direction="out"/>
+    </method>
+    <method name="ListEnrolledFingers">
+      <arg name="username" type="s" direction="in"/>
+      <arg name="names" type="a{ss}" direction="out"/>
+    </method>
+    <method name="GetMaxFingers">
+      <arg name="count" type="i" direction="out"/>
+    </method>
+    <method name="EnrollFinger">
+      <arg name="finger" type="s" direction="in"/>
+      <arg name="name" type="s" direction="in"/>
+    </method>
+    <method name="StopEnroll"/>
+    <method name="ListFingers">
+      <arg name="username" type="s" direction="in"/>
+      <arg name="fingers" type="as" direction="out"/>
+    </method>
+    <method name="DeleteFinger">
+      <arg name="username" type="s" direction="in"/>
+      <arg name="finger" type="s" direction="in"/>
+    </method>
+    <method name="DeleteAllFingers">
+      <arg name="username" type="s" direction="in"/>
+    </method>
+    <method name="RenameFinger">
+      <arg name="username" type="s" direction="in"/>
+      <arg name="finger" type="s" direction="in"/>
+      <arg name="newName" type="s" direction="in"/>
+    </method>
+    <signal name="EnrollStatus">
+      <arg name="id" type="s"/>
+      <arg name="code" type="i"/>
+      <arg name="msg" type="s"/>
+    </signal>
+    <signal name="Touch">
+      <arg name="id" type="s"/>
+      <arg name="pressed" type="b"/>
+    </signal>
+    <property name="DefaultDevice" type="s" access="read"/>
+  </interface>
+  <interface name="org.deepin.dde.Authenticate1.CharaManger">
+    <method name="List">
+      <arg name="driverName" type="s" direction="in"/>
+      <arg name="charaType" type="i" direction="in"/>
+      <arg name="outArg0" type="s" direction="out"/>
+    </method>
+    <method name="EnrollStart">
+      <arg name="driverName" type="s" direction="in"/>
+      <arg name="charaType" type="i" direction="in"/>
+      <arg name="charaName" type="s" direction="in"/>
+      <arg name="outArg0" type="h" direction="out"/>
+    </method>
+    <method name="EnrollStop"/>
+    <method name="Delete">
+      <arg name="charaType" type="i" direction="in"/>
+      <arg name="charaName" type="s" direction="in"/>
+    </method>
+    <method name="Rename">
+      <arg name="charaType" type="i" direction="in"/>
+      <arg name="oldName" type="s" direction="in"/>
+      <arg name="newName" type="s" direction="in"/>
+    </method>
+    <signal name="EnrollStatus">
+      <arg name="Sender" type="s"/>
+      <arg name="Code" type="i"/>
+      <arg name="Msg" type="s"/>
+    </signal>
+    <signal name="CharaUpdated">
+      <arg name="DriverName" type="s"/>
+      <arg name="CharaType" type="i"/>
+    </signal>
+    <signal name="DriverChanged"/>
+    <property name="DriverInfo" type="s" access="read"/>
+  </interface>
+</node>
+"""
+
+# Enrollment status codes of the DDE API, as read by dde-control-center
+# (CharaMangerModel::EnrollStatusType, EnrollFailedCode, EnrollRetryCode).
+ET_COMPLETED, ET_FAILED, ET_STAGE_PASS, ET_RETRY, ET_DISCONNECT = range(5)
+FC_UNKNOWN_ERROR, FC_REPEAT_TEMPLATE, FC_ENROLL_BROKEN, FC_DATA_FULL = range(1, 5)
+(RC_TOUCH_TOO_SHORT, RC_ERROR_FIGURE, RC_REPEAT_TOUCH_DATA,
+ RC_REPEAT_FINGER_DATA, RC_SWIPE_TOO_SHORT, RC_FINGER_NOT_CENTER,
+ RC_REMOVE_AND_RETRY, RC_CANNOT_RECOGNIZE) = range(1, 9)
+
+# fprintd EnrollStatus result -> (DDE code, DDE subcode or None).
+# "enroll-stage-passed" carries a progress value instead of a subcode.
+ENROLL_STATUS_MAP = {
+    "enroll-completed": (ET_COMPLETED, None),
+    "enroll-stage-passed": (ET_STAGE_PASS, None),
+    "enroll-failed": (ET_FAILED, None),
+    "enroll-unknown-error": (ET_FAILED, FC_UNKNOWN_ERROR),
+    "enroll-duplicate": (ET_FAILED, FC_REPEAT_TEMPLATE),
+    "enroll-data-full": (ET_FAILED, FC_DATA_FULL),
+    "enroll-retry-scan": (ET_RETRY, RC_CANNOT_RECOGNIZE),
+    "enroll-too-fast": (ET_RETRY, RC_TOUCH_TOO_SHORT),
+    "enroll-swipe-too-short": (ET_RETRY, RC_SWIPE_TOO_SHORT),
+    "enroll-finger-not-centered": (ET_RETRY, RC_FINGER_NOT_CENTER),
+    "enroll-remove-and-retry": (ET_RETRY, RC_REMOVE_AND_RETRY),
+    "enroll-disconnected": (ET_DISCONNECT, None),
+}
+
+# fprintd only knows these ten fingers.  The DDE API uses free-form names
+# ("Fingerprint1", or whatever the user typed), so each name is stored
+# against one of these slots.  EnrollFinger says which one; a client that only
+# knows Enroll gets the first free slot, in this order.
+FINGER_SLOTS = (
+    "right-index-finger", "left-index-finger",
+    "right-thumb", "left-thumb",
+    "right-middle-finger", "left-middle-finger",
+    "right-ring-finger", "left-ring-finger",
+    "right-little-finger", "left-little-finger",
+)
+MAX_LABEL_LENGTH = 64
+
+# Readers that hold fewer fingerprints than there are fingers, by the name
+# fprintd gives them; its D-Bus API does not tell the capacity.  This only
+# informs clients.  The refusal comes from the reader ("enroll-data-full"), so
+# an entry that is out of date does not keep anybody from enrolling here.
+#
+# Touch ID on Apple Silicon: SEP_USER_CAPACITY in the Aurora Silicon kernel
+# (drivers/soc/apple/bio.rs), for all Linux accounts together.
+READER_MAX_FINGERS = {
+    "Apple secure enclave fingerprint sensor": 3,
+}
+
+# Seconds to wait for requests in flight when asked to stop.
+SHUTDOWN_GRACE = 5
+
+log = logging.getLogger("dde-fprintd-bridge")
+
+
+class BridgeError(Exception):
+    """An error to hand back to the D-Bus caller."""
+
+    def __init__(self, name, message):
+        super().__init__(message)
+        self.name = name
+        self.message = message
+
+
+class CallError(BridgeError):
+    """A failed outgoing D-Bus call, keeping the remote error name."""
+
+    @classmethod
+    def from_glib(cls, err):
+        name = Gio.DBusError.get_remote_error(err)
+        if not name or not Gio.dbus_is_error_name(name):
+            name = ERR_FAILED
+        return cls(name, err.message)
+
+
+# --------------------------------------------------------------------------
+# Minimal coroutine support on top of the GLib main loop.
+#
+# A task is a generator.  It yields "waiters": callables that take a
+# function done(value, error) and call it once, later, from the main loop.
+# The task resumes with the value, or with the error raised at the yield.
+# This keeps every request sequential to read while nothing ever blocks the
+# main loop, in particular not a polkit password prompt.
+# --------------------------------------------------------------------------
+
+def run_task(gen):
+    def step(value=None, error=None):
+        try:
+            if error is not None:
+                waiter = gen.throw(error)
+            else:
+                waiter = gen.send(value)
+        except StopIteration:
+            return
+        except Exception:  # pylint: disable=broad-except
+            log.exception("unhandled error in task")
+            return
+        waiter(step)
+
+    step()
+
+
+def dbus_call(conn, name, path, iface, method, params=None, reply_type=None,
+              timeout_ms=25000):
+    """Waiter for an asynchronous D-Bus method call; yields the reply tuple."""
+
+    def waiter(done):
+        def on_reply(source, result):
+            try:
+                reply = source.call_finish(result)
+            except GLib.Error as err:
+                done(None, CallError.from_glib(err))
+                return
+            done(reply.unpack() if reply is not None else (), None)
+
+        conn.call(name, path, iface, method, params,
+                  GLib.VariantType.new(reply_type) if reply_type else None,
+                  Gio.DBusCallFlags.NONE, timeout_ms, None, on_reply)
+
+    return waiter
+
+
+class TaskLock:
+    """Mutual exclusion between tasks, in arrival order."""
+
+    def __init__(self):
+        self._locked = False
+        self._waiting = []
+
+    def acquire(self):
+        def waiter(done):
+            if self._locked:
+                self._waiting.append(done)
+            else:
+                self._locked = True
+                done(None, None)
+
+        return waiter
+
+    def release(self):
+        if self._waiting:
+            done = self._waiting.pop(0)
+            GLib.idle_add(lambda: done(None, None) and False)
+        else:
+            self._locked = False
+
+
+# --------------------------------------------------------------------------
+# Fingerprint names
+# --------------------------------------------------------------------------
+
+def check_label(label):
+    """Validate a fingerprint name coming from a client."""
+    if not label or len(label) > MAX_LABEL_LENGTH:
+        raise BridgeError(ERR_INVALID_ARGS,
+                          "fingerprint name must have 1 to %d characters"
+                          % MAX_LABEL_LENGTH)
+    if any(unicodedata.category(ch).startswith("C") for ch in label):
+        raise BridgeError(ERR_INVALID_ARGS,
+                          "fingerprint name contains control characters")
+    return label
+
+
+def named_fingers(enrolled, labels):
+    """Return [(slot, name)] for the enrolled slots, in FINGER_SLOTS order.
+
+    A slot enrolled outside of this bridge (fprintd-enroll, another desktop)
+    has no stored name and is shown under its fprintd name.
+    """
+    order = {slot: index for index, slot in enumerate(FINGER_SLOTS)}
+    slots = sorted(set(enrolled), key=lambda s: (order.get(s, len(order)), s))
+    used = {labels[slot] for slot in slots if slot in labels}
+    result = []
+    for slot in slots:
+        name = labels.get(slot)
+        if name is None:
+            name = slot
+            while name in used:
+                name += "_"
+            used.add(name)
+        result.append((slot, name))
+    return result
+
+
+def free_fingers(enrolled):
+    """The slots nothing is enrolled in, in the order Enroll uses them."""
+    return [slot for slot in FINGER_SLOTS if slot not in enrolled]
+
+
+class LabelStore:
+    """Persistent map of fprintd finger slot -> DDE fingerprint name.
+
+    One JSON file per user name, like fprintd keys its own storage by user
+    name.  Only this bridge writes here; the files hold no biometric data.
+    """
+
+    def __init__(self, directory):
+        self._dir = directory
+
+    def _path(self, username):
+        # quote() leaves no "/" and no NUL, so the name stays in the directory.
+        return os.path.join(self._dir,
+                            urllib.parse.quote(username, safe="") + ".json")
+
+    def load(self, username):
+        try:
+            with open(self._path(username), encoding="utf-8") as stream:
+                data = json.load(stream)
+            labels = data["labels"]
+            if not isinstance(labels, dict):
+                raise ValueError("labels is not an object")
+        except FileNotFoundError:
+            return {}
+        except (OSError, ValueError, KeyError, TypeError) as err:
+            log.warning("ignoring unreadable name file for %s: %s",
+                        username, err)
+            return {}
+        return {slot: name for slot, name in labels.items()
+                if slot in FINGER_SLOTS and isinstance(name, str)
+                and 0 < len(name) <= MAX_LABEL_LENGTH}
+
+    def save(self, username, labels):
+        if not labels:
+            self.remove(username)
+            return
+        os.makedirs(self._dir, mode=0o700, exist_ok=True)
+        path = self._path(username)
+        tmp = path + ".tmp"
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW,
+                     0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as stream:
+            json.dump({"version": 1, "labels": labels}, stream,
+                      ensure_ascii=False, indent=1, sort_keys=True)
+            stream.write("\n")
+        os.replace(tmp, path)
+
+    def remove(self, username):
+        try:
+            os.unlink(self._path(username))
+        except FileNotFoundError:
+            pass
+
+
+# --------------------------------------------------------------------------
+# The service
+# --------------------------------------------------------------------------
+
+class Session:
+    """A claim: one bus connection managing the fingerprints of one user."""
+
+    def __init__(self, sender, username, device):
+        self.sender = sender
+        self.username = username
+        self.device = device
+        self.enroll = None      # dict while an enrollment is running
+        self.ending = False
+        self.watch_id = 0
+        self.last_activity = time.monotonic()
+
+    def touch(self):
+        self.last_activity = time.monotonic()
+
+
+class Bridge:
+    def __init__(self, bus, fprintd_bus, store, use_polkit, idle_timeout,
+                 claim_timeout):
+        self.bus = bus                  # where our name lives, and polkit
+        self.fprintd_bus = fprintd_bus  # where fprintd lives
+        self.store = store
+        self.use_polkit = use_polkit
+        self.idle_timeout = idle_timeout
+        self.claim_timeout = claim_timeout
+        self.loop = GLib.MainLoop()
+        self.lock = TaskLock()
+        self.session = None
+        self.device_path = None
+        self.device_name = ""
+        self.exit_code = 0
+        self._inflight = 0
+        self._stopping = False
+        self._last_activity = time.monotonic()
+
+        self._methods = {
+            (ROOT_IFACE, "ResetLimits"): self._reset_limits,
+            (FP_IFACE, "Claim"): self._claim,
+            (FP_IFACE, "Enroll"): self._enroll,
+            (FP_IFACE, "ListFreeFingers"): self._list_free_fingers,
+            (FP_IFACE, "ListEnrolledFingers"): self._list_enrolled_fingers,
+            (FP_IFACE, "GetMaxFingers"): self._get_max_fingers,
+            (FP_IFACE, "EnrollFinger"): self._enroll_finger,
+            (FP_IFACE, "StopEnroll"): self._stop_enroll,
+            (FP_IFACE, "ListFingers"): self._list_fingers,
+            (FP_IFACE, "DeleteFinger"): self._delete_finger,
+            (FP_IFACE, "DeleteAllFingers"): self._delete_all_fingers,
+            (FP_IFACE, "RenameFinger"): self._rename_finger,
+            (CHARA_IFACE, "List"): self._chara_list,
+            (CHARA_IFACE, "EnrollStop"): self._chara_noop,
+            (CHARA_IFACE, "EnrollStart"): self._chara_unsupported,
+            (CHARA_IFACE, "Delete"): self._chara_unsupported,
+            (CHARA_IFACE, "Rename"): self._chara_unsupported,
+        }
+
+    # ---- start and stop --------------------------------------------------
+
+    def run(self):
+        node = Gio.DBusNodeInfo.new_for_xml(INTROSPECTION_XML)
+        for path, iface in ((ROOT_PATH, ROOT_IFACE), (FP_PATH, FP_IFACE),
+                            (CHARA_PATH, CHARA_IFACE)):
+            self.bus.register_object(path, node.lookup_interface(iface),
+                                     self._on_method_call,
+                                     self._on_get_property, None)
+
+        self.fprintd_bus.signal_subscribe(
+            FPRINT_NAME, FPRINT_DEVICE_IFACE, "EnrollStatus", None, None,
+            Gio.DBusSignalFlags.NONE, self._on_fprintd_enroll_status)
+        Gio.bus_watch_name_on_connection(
+            self.fprintd_bus, FPRINT_NAME, Gio.BusNameWatcherFlags.NONE,
+            self._on_fprintd_appeared, self._on_fprintd_vanished)
+        self.bus.signal_subscribe(
+            DBUS_NAME, DBUS_IFACE, "NameLost", DBUS_PATH, BUS_NAME,
+            Gio.DBusSignalFlags.NONE, self._on_name_lost)
+        self.bus.connect("closed", self._on_bus_closed)
+
+        unix_signal_add(GLib.PRIORITY_DEFAULT, signal.SIGTERM,
+                        self._on_terminate)
+        unix_signal_add(GLib.PRIORITY_DEFAULT, signal.SIGINT,
+                        self._on_terminate)
+        GLib.timeout_add_seconds(1, self._on_tick)
+
+        run_task(self._startup())
+        self.loop.run()
+        return self.exit_code
+
+    def _startup(self):
+        # Know the device before taking the name, so that the first property
+        # read of a client that activated us already has the answer.
+        yield from self._refresh_device()
+        try:
+            (reply,) = yield dbus_call(
+                self.bus, DBUS_NAME, DBUS_PATH, DBUS_IFACE, "RequestName",
+                GLib.Variant("(su)", (BUS_NAME, 4)), "(u)")  # DO_NOT_QUEUE
+        except CallError as err:
+            log.error("cannot own %s: %s", BUS_NAME, err.message)
+            reply = 0
+        if reply not in (1, 4):  # primary owner, already owner
+            if reply:
+                log.error("%s is owned by another process", BUS_NAME)
+            self.exit_code = 1
+            self.loop.quit()
+            return
+        log.info("ready, fingerprint device: %s",
+                 self.device_name or "none")
+
+    def _on_name_lost(self, *_args):
+        if not self._stopping:
+            log.error("lost the bus name %s", BUS_NAME)
+            self.exit_code = 1
+            self._begin_shutdown()
+
+    def _on_bus_closed(self, *_args):
+        log.error("bus connection closed")
+        self.exit_code = 1
+        self.loop.quit()
+
+    def _on_terminate(self):
+        self._begin_shutdown()
+        return GLib.SOURCE_CONTINUE
+
+    def _set_stopping(self):
+        if not self._stopping:
+            self._stopping = True
+            # Requests in flight get a moment to finish.  One that waits
+            # for a password prompt may never do so.
+            GLib.timeout_add_seconds(SHUTDOWN_GRACE, self.loop.quit)
+
+    def _begin_shutdown(self):
+        """Stop once requests in flight are answered and the claim is gone."""
+        self._set_stopping()
+        if self.session is not None and not self.session.ending:
+            run_task(self._drop_session(self.session, notify=True))
+        self._maybe_quit()
+
+    def _maybe_quit(self):
+        if self._stopping and self._inflight == 0 and self.session is None:
+            self.loop.quit()
+
+    def _on_tick(self):
+        now = time.monotonic()
+        session = self.session
+        if session is not None:
+            if (not session.ending
+                    and now - session.last_activity > self.claim_timeout):
+                log.warning("claim of %s (%s) timed out", session.username,
+                            session.sender)
+                run_task(self._drop_session(session, notify=True))
+        elif (self.idle_timeout > 0 and not self._stopping
+              and self._inflight == 0
+              and now - self._last_activity > self.idle_timeout):
+            self._idle_exit()
+        return GLib.SOURCE_CONTINUE
+
+    def _idle_exit(self):
+        # Give the name back first: a request sent from now on activates a
+        # new instance, and the ones already queued for this one are still
+        # answered before it leaves.
+        log.info("idle, exiting")
+        self._set_stopping()
+        try:
+            self.bus.call_sync(DBUS_NAME, DBUS_PATH, DBUS_IFACE, "ReleaseName",
+                               GLib.Variant("(s)", (BUS_NAME,)), None,
+                               Gio.DBusCallFlags.NONE, 5000, None)
+        except GLib.Error as err:
+            log.warning("ReleaseName failed: %s", err.message)
+        GLib.idle_add(lambda: self._maybe_quit() and False)
+
+    # ---- incoming calls --------------------------------------------------
+
+    def _on_get_property(self, _conn, _sender, _path, iface, prop):
+        self._last_activity = time.monotonic()
+        if iface == FP_IFACE and prop == "DefaultDevice":
+            # Reads are answered from the cache; look again for next time.
+            run_task(self._refresh_device())
+            return GLib.Variant("s", self.device_name)
+        if iface == CHARA_IFACE and prop == "DriverInfo":
+            # A JSON list of {"DriverName", "CharaType"}; no face or iris
+            # driver is ever available here.
+            return GLib.Variant("s", "[]")
+        if iface == ROOT_IFACE:
+            # FrameworkState 0 is "unavailable": components that would use
+            # deepin-authenticate for login or unlock must keep using PAM.
+            if prop in ("FrameworkState", "SupportedFlags"):
+                return GLib.Variant("i", 0)
+            if prop == "SupportEncrypts":
+                return GLib.Variant("s", "")
+        return None
+
+    def _on_method_call(self, _conn, sender, _path, iface, method, params,
+                        invocation):
+        handler = self._methods.get((iface, method))
+        if handler is None:
+            invocation.return_dbus_error(ERR_UNKNOWN_METHOD,
+                                         "No such method " + method)
+            return
+        self._inflight += 1
+        self._last_activity = time.monotonic()
+        run_task(self._serve(handler, sender, params.unpack(), invocation,
+                             iface + "." + method))
+
+    def _serve(self, handler, sender, args, invocation, what):
+        try:
+            result = yield from handler(sender, *args)
+        except BridgeError as err:
+            log.info("%s from %s refused: %s: %s", what, sender, err.name,
+                     err.message)
+            invocation.return_dbus_error(err.name, err.message)
+        except Exception:  # pylint: disable=broad-except
+            log.exception("%s from %s failed", what, sender)
+            invocation.return_dbus_error(ERR_FAILED, "Internal error")
+        else:
+            invocation.return_value(result)
+        finally:
+            self._inflight -= 1
+            self._last_activity = time.monotonic()
+            self._maybe_quit()
+
+    # ---- who is calling, and may they ------------------------------------
+
+    def _caller_uid(self, sender):
+        try:
+            (uid,) = yield dbus_call(
+                self.bus, DBUS_NAME, DBUS_PATH, DBUS_IFACE,
+                "GetConnectionUnixUser", GLib.Variant("(s)", (sender,)),
+                "(u)")
+        except CallError as err:
+            raise BridgeError(ERR_ACCESS_DENIED,
+                              "Cannot identify the caller: " + err.message)
+        return uid
+
+    def _caller_user(self, sender, requested, root_may_act_for_others=False):
+        """Return the user name the caller may act on, or refuse."""
+        uid = yield from self._caller_uid(sender)
+        if root_may_act_for_others and uid == 0 and requested:
+            return requested
+        try:
+            own = pwd.getpwuid(uid).pw_name
+        except KeyError:
+            raise BridgeError(ERR_ACCESS_DENIED, "Unknown user id %d" % uid)
+        if requested in ("", own):
+            return own
+        raise BridgeError(ERR_ACCESS_DENIED,
+                          "Only the fingerprints of the calling user can be "
+                          "managed")
+
+    def _check_polkit(self, sender, action, interactive):
+        if not self.use_polkit:
+            return
+        params = GLib.Variant(
+            "((sa{sv})sa{ss}us)",
+            (("system-bus-name", {"name": GLib.Variant("s", sender)}),
+             action, {}, 1 if interactive else 0, ""))
+        try:
+            (result,) = yield dbus_call(
+                self.bus, POLKIT_NAME, POLKIT_PATH, POLKIT_IFACE,
+                "CheckAuthorization", params, "((bba{ss}))",
+                GLib.MAXINT if interactive else 25000)
+        except CallError as err:
+            raise BridgeError(ERR_ACCESS_DENIED,
+                              "Authorization check failed: " + err.message)
+        if not result[0]:
+            raise BridgeError(ERR_ACCESS_DENIED, "Not authorized: " + action)
+
+    # ---- fprintd ---------------------------------------------------------
+
+    def _fprintd(self, path, method, params=None, reply_type=None,
+                 iface=FPRINT_DEVICE_IFACE):
+        return dbus_call(self.fprintd_bus, FPRINT_NAME, path, iface, method,
+                         params, reply_type)
+
+    def _refresh_device(self):
+        try:
+            (path,) = yield self._fprintd(
+                FPRINT_MANAGER_PATH, "GetDefaultDevice", None, "(o)",
+                FPRINT_MANAGER_IFACE)
+        except CallError as err:
+            if err.name != FPRINT_ERR + "NoSuchDevice":
+                # fprintd did not answer; that says nothing about the
+                # reader, so what is known about it stays as it is.
+                log.warning("cannot query fprintd: %s", err.message)
+                return
+            path, name = None, ""
+        else:
+            try:
+                (name,) = yield self._fprintd(
+                    path, "Get",
+                    GLib.Variant("(ss)", (FPRINT_DEVICE_IFACE, "name")),
+                    "(v)", PROPS_IFACE)
+            except CallError:
+                name = ""
+            name = name or path.rsplit("/", 1)[-1]
+        self.device_path = path
+        if name != self.device_name:
+            self.device_name = name
+            self.bus.emit_signal(
+                None, FP_PATH, PROPS_IFACE, "PropertiesChanged",
+                GLib.Variant("(sa{sv}as)",
+                             (FP_IFACE,
+                              {"DefaultDevice": GLib.Variant("s", name)},
+                              [])))
+
+    def _require_device(self):
+        yield from self._refresh_device()
+        if self.device_path is None:
+            raise BridgeError(FPRINT_ERR + "NoSuchDevice",
+                              "No fingerprint reader available")
+        return self.device_path
+
+    def _enrolled_slots(self, device, username):
+        try:
+            (slots,) = yield self._fprintd(
+                device, "ListEnrolledFingers",
+                GLib.Variant("(s)", (username,)), "(as)")
+        except CallError as err:
+            if err.name == FPRINT_ERR + "NoEnrolledPrints":
+                return []
+            raise
+        return slots
+
+    def _on_fprintd_appeared(self, *_args):
+        run_task(self._refresh_device())
+
+    def _on_fprintd_vanished(self, *_args):
+        # fprintd may simply have exited while idle, so the device is kept.
+        # A claim, however, does not survive it.
+        session = self.session
+        if session is not None and not session.ending:
+            log.warning("fprintd went away during a claim")
+            run_task(self._drop_session(session, notify=True))
+
+    # ---- claims ----------------------------------------------------------
+
+    def _owned_session(self, sender):
+        session = self.session
+        if session is None or session.ending or session.sender != sender:
+            raise BridgeError(ERR_ACCESS_DENIED,
+                              "The device is not claimed by the caller")
+        session.touch()
+        return session
+
+    def _end_session(self, session):
+        """Stop what is running and give the device back.  Needs the lock."""
+        session.ending = True
+        if session.enroll is not None:
+            # fprintd keeps the enroll action open after its last status
+            # until it is told to stop.
+            try:
+                yield self._fprintd(session.device, "EnrollStop")
+            except CallError as err:
+                log.debug("EnrollStop: %s", err.message)
+        try:
+            yield self._fprintd(session.device, "Release")
+        except CallError as err:
+            log.warning("Release: %s", err.message)
+        if session.watch_id:
+            Gio.bus_unwatch_name(session.watch_id)
+            session.watch_id = 0
+        if self.session is session:
+            self.session = None
+        log.info("claim of %s (%s) ended", session.username, session.sender)
+
+    def _drop_session(self, session, notify):
+        """End a claim from outside a request (timeout, client gone...)."""
+        yield self.lock.acquire()
+        try:
+            if self.session is session and not session.ending:
+                interrupted = (session.enroll is not None
+                               and not session.enroll["done"])
+                yield from self._end_session(session)
+                if notify and interrupted:
+                    self._emit_enroll_status(session, ET_DISCONNECT, "")
+        finally:
+            self.lock.release()
+            self._maybe_quit()
+
+    def _on_client_vanished(self, _conn, name):
+        session = self.session
+        if session is not None and session.sender == name \
+                and not session.ending:
+            log.info("%s disconnected while holding the claim", name)
+            run_task(self._drop_session(session, notify=False))
+
+    def _emit_enroll_status(self, session, code, msg):
+        # Sent to the claiming connection only, not broadcast.
+        self.bus.emit_signal(session.sender, FP_PATH, FP_IFACE, "EnrollStatus",
+                             GLib.Variant("(sis)",
+                                          (session.username, code, msg)))
+
+    # ---- org.deepin.dde.Authenticate1.Fingerprint ------------------------
+
+    def _claim(self, sender, username, claimed):
+        user = yield from self._caller_user(sender, username)
+        if not claimed:
+            yield self.lock.acquire()
+            try:
+                session = self.session
+                if session is not None and session.sender == sender \
+                        and not session.ending:
+                    yield from self._end_session(session)
+            finally:
+                self.lock.release()
+            return None
+
+        if self._stopping:
+            raise BridgeError(ERR_FAILED, "The service is shutting down")
+        # May show a password prompt and take a long time; done before the
+        # lock so that it holds nobody else up.
+        yield from self._check_polkit(sender, ACTION_ENROLL, True)
+
+        yield self.lock.acquire()
+        try:
+            session = self.session
+            if session is not None:
+                if session.sender == sender and session.username == user \
+                        and not session.ending:
+                    session.touch()
+                    return None
+                raise BridgeError(FPRINT_ERR + "AlreadyInUse",
+                                  "The fingerprint reader is in use")
+            device = yield from self._require_device()
+            yield self._fprintd(device, "Claim", GLib.Variant("(s)", (user,)))
+            session = Session(sender, user, device)
+            self.session = session
+            log.info("claim of %s (%s) started", user, sender)
+            # Calls back at once if the caller is already gone.
+            session.watch_id = Gio.bus_watch_name_on_connection(
+                self.bus, sender, Gio.BusNameWatcherFlags.NONE, None,
+                self._on_client_vanished)
+        finally:
+            self.lock.release()
+        return None
+
+    def _enroll(self, sender, name):
+        """Enroll of the Deepin API: its "finger" is only a name."""
+        yield from self._start_enroll(sender, None, name)
+        return None
+
+    def _enroll_finger(self, sender, finger, name):
+        """Enroll the given fprintd finger under a name."""
+        if finger not in FINGER_SLOTS:
+            raise BridgeError(ERR_INVALID_ARGS, "Unknown finger")
+        yield from self._start_enroll(sender, finger, name)
+        return None
+
+    def _start_enroll(self, sender, slot, name):
+        """Start enrolling into slot, or into the first free one if None."""
+        yield self.lock.acquire()
+        try:
+            session = self._owned_session(sender)
+            if session.enroll is not None:
+                raise BridgeError(FPRINT_ERR + "AlreadyInUse",
+                                  "An enrollment is already running")
+            check_label(name)
+
+            # The device is claimed, so nobody else can enroll in between:
+            # the slot found free here is still free when fprintd starts.
+            # That matters because fprintd replaces the print of a used slot.
+            enrolled = yield from self._enrolled_slots(session.device,
+                                                       session.username)
+            labels = self.store.load(session.username)
+            labels = {s: n for s, n in labels.items() if s in enrolled}
+            if name in (used for _slot, used
+                        in named_fingers(enrolled, labels)):
+                raise BridgeError(ERR_INVALID_ARGS,
+                                  "A fingerprint with this name exists")
+            free = free_fingers(enrolled)
+            if not free:
+                raise BridgeError(ERR_LIMITS,
+                                  "All ten fingerprints are in use")
+            if slot is None:
+                slot = free[0]
+            elif slot not in free:
+                raise BridgeError(ERR_INVALID_ARGS,
+                                  "This finger is already enrolled")
+
+            try:
+                (stages,) = yield self._fprintd(
+                    session.device, "Get",
+                    GLib.Variant("(ss)", (FPRINT_DEVICE_IFACE,
+                                          "num-enroll-stages")),
+                    "(v)", PROPS_IFACE)
+            except CallError:
+                stages = -1
+            yield self._fprintd(session.device, "EnrollStart",
+                                GLib.Variant("(s)", (slot,)))
+            session.enroll = {"slot": slot, "name": name, "passed": 0,
+                              "stages": stages, "done": False}
+            session.touch()
+            log.info("enrolling %s for %s", slot, session.username)
+        finally:
+            self.lock.release()
+
+    def _on_fprintd_enroll_status(self, _conn, _sender, path, _iface, _signal,
+                                  params):
+        session = self.session
+        if session is None or session.ending or session.enroll is None \
+                or session.enroll["done"] or path != session.device:
+            return
+        enroll = session.enroll
+        result, done = params.unpack()
+        session.touch()
+
+        code, subcode = ENROLL_STATUS_MAP.get(result, (None, None))
+        if code is None:
+            if not done:
+                return
+            code, subcode = ET_FAILED, FC_UNKNOWN_ERROR
+
+        msg = ""
+        if code == ET_STAGE_PASS:
+            enroll["passed"] += 1
+            if enroll["stages"] > 0:
+                # 100 is announced by the completed status alone.
+                progress = enroll["passed"] * 100 // enroll["stages"]
+                msg = json.dumps({"progress": max(1, min(99, progress))})
+        elif subcode is not None:
+            msg = json.dumps({"subcode": subcode})
+
+        if code == ET_COMPLETED:
+            # Store the name first: the client lists the fingerprints as
+            # soon as it sees the status.
+            try:
+                labels = self.store.load(session.username)
+                labels[enroll["slot"]] = enroll["name"]
+                self.store.save(session.username, labels)
+            except OSError as err:
+                log.error("cannot store the fingerprint name: %s", err)
+        if done:
+            enroll["done"] = True
+        log.debug("enroll status %s done=%s -> %d %s", result, done, code, msg)
+        self._emit_enroll_status(session, code, msg)
+        if done:
+            run_task(self._drop_session(session, notify=False))
+
+    def _stop_enroll(self, sender):
+        yield self.lock.acquire()
+        try:
+            session = self.session
+            # The Control Center also calls this after the enrollment has
+            # ended, and it does not release its claim after a cancel; so
+            # stopping an enrollment ends the claim, and anything else is
+            # not an error.
+            if session is not None and session.sender == sender \
+                    and not session.ending and session.enroll is not None:
+                interrupted = not session.enroll["done"]
+                yield from self._end_session(session)
+                if interrupted:
+                    self._emit_enroll_status(session, ET_DISCONNECT, "")
+        finally:
+            self.lock.release()
+        return None
+
+    def _named_fingers_of(self, sender, username):
+        """[(slot, name)] of a user, if the caller may list them."""
+        user = yield from self._caller_user(sender, username,
+                                            root_may_act_for_others=True)
+        yield from self._check_polkit(sender, ACTION_VERIFY, False)
+        yield from self._refresh_device()
+        if self.device_path is None:
+            return []
+        enrolled = yield from self._enrolled_slots(self.device_path, user)
+        return named_fingers(enrolled, self.store.load(user))
+
+    def _list_fingers(self, sender, username):
+        fingers = yield from self._named_fingers_of(sender, username)
+        return GLib.Variant("(as)", ([name for _slot, name in fingers],))
+
+    def _list_enrolled_fingers(self, sender, username):
+        """The same with the finger each name belongs to."""
+        fingers = yield from self._named_fingers_of(sender, username)
+        return GLib.Variant("(a{ss})", (dict(fingers),))
+
+    def _list_free_fingers(self, sender, username):
+        user = yield from self._caller_user(sender, username,
+                                            root_may_act_for_others=True)
+        yield from self._check_polkit(sender, ACTION_VERIFY, False)
+        # Unlike in ListFingers, no reader is an error here: an empty list
+        # would read as "all ten are enrolled".
+        device = yield from self._require_device()
+        enrolled = yield from self._enrolled_slots(device, user)
+        return GLib.Variant("(as)", (free_fingers(enrolled),))
+
+    def _get_max_fingers(self, _sender):
+        """How many fingerprints fit in the reader.
+
+        Says nothing about users, and DefaultDevice names the reader to
+        anybody, so there is nothing to authorize.
+        """
+        yield from self._require_device()
+        return GLib.Variant("(i)", (READER_MAX_FINGERS.get(
+            self.device_name, len(FINGER_SLOTS)),))
+
+    def _delete_finger(self, sender, username, finger):
+        user = yield from self._caller_user(sender, username)
+        yield self.lock.acquire()
+        try:
+            session = self._owned_session(sender)
+            if session.username != user:
+                raise BridgeError(ERR_ACCESS_DENIED,
+                                  "The device is claimed for another user")
+            if session.enroll is not None:
+                raise BridgeError(FPRINT_ERR + "AlreadyInUse",
+                                  "An enrollment is running")
+            enrolled = yield from self._enrolled_slots(session.device, user)
+            labels = self.store.load(user)
+            slots = [slot for slot, name in named_fingers(enrolled, labels)
+                     if name == finger]
+            if not slots:
+                raise BridgeError(ERR_INVALID_ARGS, "No such fingerprint")
+            yield self._fprintd(session.device, "DeleteEnrolledFinger",
+                                GLib.Variant("(s)", (slots[0],)))
+            labels = {s: n for s, n in labels.items()
+                      if s in enrolled and s != slots[0]}
+            self.store.save(user, labels)
+            log.info("deleted %s of %s", slots[0], user)
+        finally:
+            self.lock.release()
+        return None
+
+    def _delete_all_fingers(self, sender, username):
+        user = yield from self._caller_user(sender, username,
+                                            root_may_act_for_others=True)
+        yield from self._check_polkit(sender, ACTION_ENROLL, True)
+        yield self.lock.acquire()
+        try:
+            if self.session is not None:
+                raise BridgeError(FPRINT_ERR + "AlreadyInUse",
+                                  "The fingerprint reader is in use")
+            yield from self._refresh_device()
+            device = self.device_path
+            if device is not None:
+                yield self._fprintd(device, "Claim",
+                                    GLib.Variant("(s)", (user,)))
+                try:
+                    yield self._fprintd(device, "DeleteEnrolledFingers2")
+                except CallError as err:
+                    if err.name != FPRINT_ERR + "NoEnrolledPrints":
+                        raise
+                finally:
+                    try:
+                        yield self._fprintd(device, "Release")
+                    except CallError as err:
+                        log.warning("Release: %s", err.message)
+            # Without a reader there is nothing fprintd can delete, but the
+            # names of a removed account must not be left for its successor.
+            self.store.remove(user)
+            log.info("deleted all fingerprints of %s", user)
+        finally:
+            self.lock.release()
+        return None
+
+    def _rename_finger(self, sender, username, finger, new_name):
+        user = yield from self._caller_user(sender, username)
+        yield from self._check_polkit(sender, ACTION_VERIFY, False)
+        check_label(new_name)
+        yield self.lock.acquire()
+        try:
+            device = yield from self._require_device()
+            enrolled = yield from self._enrolled_slots(device, user)
+            labels = self.store.load(user)
+            labels = {s: n for s, n in labels.items() if s in enrolled}
+            fingers = named_fingers(enrolled, labels)
+            slots = [slot for slot, name in fingers if name == finger]
+            if not slots:
+                raise BridgeError(ERR_INVALID_ARGS, "No such fingerprint")
+            if any(name == new_name and slot != slots[0]
+                   for slot, name in fingers):
+                raise BridgeError(ERR_INVALID_ARGS,
+                                  "A fingerprint with this name exists")
+            labels[slots[0]] = new_name
+            self.store.save(user, labels)
+        finally:
+            self.lock.release()
+        return None
+
+    # ---- org.deepin.dde.Authenticate1 ------------------------------------
+
+    def _reset_limits(self, _sender, _username):
+        # Called by dde-system-daemon after a password reset.  There are no
+        # failure counters here to reset.
+        return None
+        yield  # pylint: disable=unreachable
+
+    # ---- org.deepin.dde.Authenticate1.CharaManger (face, iris) -----------
+
+    def _chara_list(self, _sender, _driver, _chara_type):
+        return GLib.Variant("(s)", ("",))
+        yield  # pylint: disable=unreachable
+
+    def _chara_noop(self, _sender, *_args):
+        return None
+        yield  # pylint: disable=unreachable
+
+    def _chara_unsupported(self, _sender, *_args):
+        raise BridgeError(ERR_NOT_SUPPORTED,
+                          "Face and iris are not supported")
+        yield  # pylint: disable=unreachable
+
+
+def connect(where):
+    if where == "system":
+        return Gio.bus_get_sync(Gio.BusType.SYSTEM, None)
+    if where == "session":
+        return Gio.bus_get_sync(Gio.BusType.SESSION, None)
+    return Gio.DBusConnection.new_for_address_sync(
+        where,
+        Gio.DBusConnectionFlags.AUTHENTICATION_CLIENT
+        | Gio.DBusConnectionFlags.MESSAGE_BUS_CONNECTION,
+        None, None)
+
+
+def main():
+    parser = argparse.ArgumentParser(
+        description="Fingerprint enrollment bridge from the DDE "
+                    "authentication D-Bus API to fprintd.")
+    parser.add_argument("--version", action="version", version=VERSION)
+    parser.add_argument(
+        "--bus", default="system", metavar="system|session|ADDRESS",
+        help="bus on which to own %s and to reach polkit (default: system)"
+        % BUS_NAME)
+    parser.add_argument(
+        "--fprintd-bus", default="same", metavar="same|system|ADDRESS",
+        help="bus on which fprintd lives (default: same as --bus)")
+    parser.add_argument(
+        "--state-dir", metavar="DIR",
+        help="where fingerprint names are stored (default: $STATE_DIRECTORY "
+             "or /var/lib/dde-fprintd-bridge)")
+    parser.add_argument(
+        "--no-polkit", action="store_true",
+        help="testing only: skip the polkit checks; refused when running "
+             "as root")
+    parser.add_argument(
+        "--idle-timeout", type=int, default=60, metavar="SECONDS",
+        help="exit after this long without requests; 0 disables "
+             "(default: 60)")
+    parser.add_argument(
+        "--claim-timeout", type=int, default=120, metavar="SECONDS",
+        help="release a claim after this long without activity "
+             "(default: 120)")
+    parser.add_argument("--debug", action="store_true")
+    args = parser.parse_args()
+
+    logging.basicConfig(level=logging.DEBUG if args.debug else logging.INFO,
+                        format="%(name)s: %(message)s", stream=sys.stderr)
+
+    if args.no_polkit and os.geteuid() == 0:
+        parser.error("--no-polkit is refused when running as root")
+    if args.claim_timeout < 1:
+        parser.error("--claim-timeout must be at least 1")
+
+    state_dir = (args.state_dir
+                 or os.environ.get("STATE_DIRECTORY", "").split(":")[0]
+                 or "/var/lib/dde-fprintd-bridge")
+    os.umask(0o077)
+
+    try:
+        bus = connect(args.bus)
+        fprintd_bus = bus if args.fprintd_bus == "same" \
+            else connect(args.fprintd_bus)
+    except GLib.Error as err:
+        log.error("cannot connect to the bus: %s", err.message)
+        return 1
+
+    bridge = Bridge(bus, fprintd_bus, LabelStore(state_dir),
+                    not args.no_polkit, args.idle_timeout, args.claim_timeout)
+    return bridge.run()
+
+
+if __name__ == "__main__":
+    sys.exit(main())
