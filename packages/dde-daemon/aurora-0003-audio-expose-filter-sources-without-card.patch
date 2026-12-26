@@ -1,0 +1,343 @@
+From: aurora-silicon-dde <noreply@invalid>
+Date: Fri, 25 Dec 2026 20:48:14 -0300
+Subject: [PATCH] audio: expose filter sources that have no card as input
+ devices
+
+Do for sources what the previous change did for sinks: a source that is
+the output side of a PipeWire filter and has no card, such as the
+microphone behind the beamforming chain of Apple Silicon laptops, gets a
+synthetic card with one always available input port, so it is listed
+and can be selected.
+
+- the monitor of a sink is never treated this way;
+- the automatic input switch accepts the port of a synthetic card, which
+  has no profile to be checked against, and no longer asks the sound
+  server about a card it does not know. Without this, the daemon fell
+  back to the null sink as the default source;
+- a source that presents itself as a microphone is labelled "Internal
+  Microphone" on a "Built-in Audio" card, with the translations PipeWire
+  already has for those strings.
+---
+ audio1/audio.go             |  8 ++--
+ audio1/audio_events.go      | 13 ++++++-
+ audio1/source.go            |  3 ++
+ audio1/virtual_sink.go      | 77 +++++++++++++++++++++++++++++++------
+ audio1/virtual_sink_test.go | 49 ++++++++++++++++++++++-
+ 5 files changed, 132 insertions(+), 18 deletions(-)
+
+diff --git a/audio1/audio.go b/audio1/audio.go
+index f040a03..e224e43 100644
+--- a/audio1/audio.go
++++ b/audio1/audio.go
+@@ -702,6 +702,7 @@ func (a *Audio) refreshSources() {
+ 	sourceInfoList := a.ctx.GetSourceList()
+ 
+ 	for _, sourceInfo := range sourceInfoList {
++		decorateVirtualSource(sourceInfo)
+ 		sourceInfoMap[sourceInfo.Index] = sourceInfo
+ 		source, exist := a.sources[sourceInfo.Index]
+ 		if exist {
+@@ -783,11 +784,12 @@ func (a *Audio) refresh() {
+ 	a.refreshCards()
+ 	logger.Debug("refresh sinks")
+ 	a.refreshSinks()
+-	// The synthetic cards are derived from the sinks. The port priorities
+-	// are refreshed below, once the saved ones have been loaded.
+-	a.syncVirtualCards()
+ 	logger.Debug("refresh sources")
+ 	a.refreshSources()
++	// The synthetic cards are derived from the sinks and the sources. The
++	// port priorities are refreshed below, once the saved ones have been
++	// loaded.
++	a.syncVirtualCards()
+ 	logger.Debug("refresh sinkinputs")
+ 	a.refershSinkInputs()
+ 	logger.Debug("refresh config")
+diff --git a/audio1/audio_events.go b/audio1/audio_events.go
+index 6078a22..6860d56 100644
+--- a/audio1/audio_events.go
++++ b/audio1/audio_events.go
+@@ -233,7 +233,10 @@ func (a *Audio) checkAutoSwitchInputPort() (auto bool, cardId uint32, portName s
+ 		}
+ 		// 配置同步可能有滞后性，需要查询声卡和端口是否存在
+ 		var pc *pulse.Card
+-		if pc, err = a.ctx.GetCard(card.Id); err != nil {
++		if card.isVirtual() {
++			// A synthetic card is unknown to the sound server.
++			pc = card.core
++		} else if pc, err = a.ctx.GetCard(card.Id); err != nil {
+ 			logger.Warning(err)
+ 			continue
+ 		}
+@@ -242,7 +245,9 @@ func (a *Audio) checkAutoSwitchInputPort() (auto bool, cardId uint32, portName s
+ 			logger.Warning(err)
+ 			continue
+ 		}
+-		if card.ActiveProfile != nil && port.Profiles.Exists(card.ActiveProfile.Name) {
++		// The only port of a synthetic card is always usable: there is no
++		// profile to check it against.
++		if card.isVirtual() || (card.ActiveProfile != nil && port.Profiles.Exists(card.ActiveProfile.Name)) {
+ 			if currentCardName != prefer.CardName ||
+ 				currentPortName != prefer.PortName {
+ 				logger.Debugf("will auto switch from input<%s,%s> to input<%s,%s>",
+@@ -535,6 +540,7 @@ func (a *Audio) handleSourceAdded(idx uint32) {
+ 		return
+ 	}
+ 	logger.Infof("source <%s:%d> added", source.Name, idx)
++	decorateVirtualSource(source)
+ 	if source.Name != nullSinkName+".monitor" &&
+ 		strings.HasSuffix(source.Name, ".monitor") {
+ 		logger.Debugf("skip %s source update", source.Name)
+@@ -548,6 +554,7 @@ func (a *Audio) handleSourceAdded(idx uint32) {
+ 		a.addSource(source)
+ 		isNewSource = true
+ 	}
++	a.syncVirtualCardsAndPriorities()
+ 	a.updatePropSources()
+ 
+ 	if source.Name == reduceNoiseSourceName && a.ReduceNoise {
+@@ -581,6 +588,7 @@ func (a *Audio) handleSourceRemoved(idx uint32) {
+ 		return
+ 	}
+ 	a.updatePropSources()
++	a.syncVirtualCardsAndPriorities()
+ 	if a.defaultSource != nil && a.defaultSource.index == idx {
+ 		logger.Warning("set default source to / because of source removed")
+ 		a.setPropDefaultSource("/")
+@@ -599,6 +607,7 @@ func (a *Audio) handleSourceChanged(idx uint32) {
+ 		return
+ 	}
+ 	logger.Infof("source <%s:%d> changed", source.Name, idx)
++	decorateVirtualSource(source)
+ 
+ 	var portChanged bool
+ 	if _, ok := a.sources[idx]; ok {
+diff --git a/audio1/source.go b/audio1/source.go
+index b8c46dd..ffd0369 100644
+--- a/audio1/source.go
++++ b/audio1/source.go
+@@ -36,6 +36,8 @@ type Source struct {
+ 	ActivePort Port
+ 	// 声卡的索引
+ 	Card uint32
++
++	props map[string]string
+ }
+ 
+ func newSource(sourceInfo *pulse.Source, audio *Audio) *Source {
+@@ -277,6 +279,7 @@ func (s *Source) update(sourceInfo *pulse.Source) (portChanged bool) {
+ 	}
+ 	s.cVolume = sourceInfo.Volume
+ 	s.channelMap = sourceInfo.ChannelMap
++	s.props = sourceInfo.Proplist
+ 	if s.Name != sourceInfo.Name {
+ 		logger.Debugf("source %s name changed from %s to %s", s.Name, s.Name, sourceInfo.Name)
+ 		s.Name = sourceInfo.Name
+diff --git a/audio1/virtual_sink.go b/audio1/virtual_sink.go
+index c905e0a..7ca91e0 100644
+--- a/audio1/virtual_sink.go
++++ b/audio1/virtual_sink.go
+@@ -37,7 +37,9 @@ const (
+ 
+ 	propDeviceDescription = "device.description"
+ 	propDeviceIconName    = "device.icon_name"
++	propDeviceClass       = "device.class"
+ 	iconNameSpeakers      = "audio-speakers"
++	iconNameMicrophone    = "audio-input-microphone"
+ 	// PipeWire already has these strings, with translations, for the
+ 	// speakers of an ordinary built-in card.
+ 	pipewireTextDomain = "pipewire"
+@@ -59,14 +61,56 @@ func virtualCardId(sinkIndex uint32) uint32 {
+ // a built-in card, with the strings of PipeWire, so it reads the same as on
+ // other machines and follows the language of the session. Any other sink
+ // keeps its own description.
+-func virtualLabels(description string, props map[string]string) (port, card string) {
+-	if props[propDeviceIconName] == iconNameSpeakers {
++func virtualLabels(description string, props map[string]string, direction int) (port, card string) {
++	icon := props[propDeviceIconName]
++	switch {
++	case direction == pulse.DirectionSink && icon == iconNameSpeakers:
+ 		return gettext.DGettext(pipewireTextDomain, "Speakers"),
+ 			gettext.DGettext(pipewireTextDomain, "Built-in Audio")
++	case direction == pulse.DirectionSource && icon == iconNameMicrophone:
++		return gettext.DGettext(pipewireTextDomain, "Internal Microphone"),
++			gettext.DGettext(pipewireTextDomain, "Built-in Audio")
+ 	}
+ 	return description, virtualCardDisplayName
+ }
+ 
++// isVirtualInputSource is isVirtualOutputSink for sources: the output side of
++// a filter that has no card and no ports of its own, such as the microphone
++// behind a beamforming chain. The monitor of a sink is never one.
++func isVirtualInputSource(source *pulse.Source) bool {
++	if source == nil || !isFilterStream(source.Proplist) {
++		return false
++	}
++	if strings.HasSuffix(source.Name, ".monitor") || source.Proplist[propDeviceClass] == "monitor" {
++		return false
++	}
++	if !isPhysicalDevice(source.Name) {
++		return false
++	}
++	if source.Card != math.MaxUint32 && source.Card != virtualCardId(source.Index) {
++		return false
++	}
++	switch len(source.Ports) {
++	case 0:
++		return true
++	case 1:
++		return source.Ports[0].Name == source.Name
++	}
++	return false
++}
++
++// decorateVirtualSource is decorateVirtualSink for sources.
++func decorateVirtualSource(source *pulse.Source) {
++	if !isVirtualInputSource(source) {
++		return
++	}
++	portDescription, _ := virtualLabels(source.Description, source.Proplist, pulse.DirectionSource)
++	port := virtualPort(source.Name, portDescription)
++	source.Ports = []pulse.PortInfo{port}
++	source.ActivePort = port
++	source.Card = virtualCardId(source.Index)
++}
++
+ func isVirtualCardName(name string) bool {
+ 	return strings.HasPrefix(name, virtualCardNamePrefix)
+ }
+@@ -117,18 +161,20 @@ func decorateVirtualSink(sink *pulse.Sink) {
+ 	if !isVirtualOutputSink(sink) {
+ 		return
+ 	}
+-	portDescription, _ := virtualLabels(sink.Description, sink.PropList)
++	portDescription, _ := virtualLabels(sink.Description, sink.PropList, pulse.DirectionSink)
+ 	port := virtualPort(sink.Name, portDescription)
+ 	sink.Ports = []pulse.PortInfo{port}
+ 	sink.ActivePort = port
+ 	sink.Card = virtualCardId(sink.Index)
+ }
+ 
+-func newVirtualCard(sinkIndex uint32, sinkName, description string, props map[string]string) *Card {
+-	portDescription, cardName := virtualLabels(description, props)
++// newVirtualCard builds the synthetic card of a sink (DirectionSink) or of a
++// source (DirectionSource), given its index, name, description and properties.
++func newVirtualCard(index uint32, name, description string, props map[string]string, direction int) *Card {
++	portDescription, cardName := virtualLabels(description, props, direction)
+ 	core := &pulse.Card{
+-		Index: virtualCardId(sinkIndex),
+-		Name:  virtualCardNamePrefix + sinkName,
++		Index: virtualCardId(index),
++		Name:  virtualCardNamePrefix + name,
+ 		// What the sink says about itself, untranslated: the type of
+ 		// the port is derived from it.
+ 		PropList: map[string]string{
+@@ -137,8 +183,8 @@ func newVirtualCard(sinkIndex uint32, sinkName, description string, props map[st
+ 		},
+ 		Ports: pulse.CardPortInfos{
+ 			{
+-				PortInfo:  virtualPort(sinkName, portDescription),
+-				Direction: pulse.DirectionSink,
++				PortInfo:  virtualPort(name, portDescription),
++				Direction: direction,
+ 			},
+ 		},
+ 	}
+@@ -150,7 +196,7 @@ func newVirtualCard(sinkIndex uint32, sinkName, description string, props map[st
+ 	return card
+ }
+ 
+-// syncVirtualCards makes the synthetic cards match the known sinks, and
++// syncVirtualCards makes the synthetic cards match the known sinks and sources, and
+ // reports whether the list of cards changed. The exported properties are
+ // updated, the port priorities are not.
+ func (a *Audio) syncVirtualCards() bool {
+@@ -158,7 +204,16 @@ func (a *Audio) syncVirtualCards() bool {
+ 	a.mu.Lock()
+ 	for _, sink := range a.sinks {
+ 		if sink.Card == virtualCardId(sink.index) {
+-			wanted[sink.Card] = newVirtualCard(sink.index, sink.Name, sink.Description, sink.props)
++			wanted[sink.Card] = newVirtualCard(sink.index, sink.Name, sink.Description, sink.props,
++				pulse.DirectionSink)
++		}
++	}
++	// A sink and its monitor source share an index, but a monitor is never
++	// attached to a synthetic card, so the ids cannot clash.
++	for _, source := range a.sources {
++		if source.Card == virtualCardId(source.index) {
++			wanted[source.Card] = newVirtualCard(source.index, source.Name, source.Description, source.props,
++				pulse.DirectionSource)
+ 		}
+ 	}
+ 	a.mu.Unlock()
+diff --git a/audio1/virtual_sink_test.go b/audio1/virtual_sink_test.go
+index a8b9491..eb3267a 100644
+--- a/audio1/virtual_sink_test.go
++++ b/audio1/virtual_sink_test.go
+@@ -79,7 +79,7 @@ func Test_decorateVirtualSink(t *testing.T) {
+ 
+ func Test_newVirtualCard(t *testing.T) {
+ 	props := filterSink().PropList
+-	card := newVirtualCard(46, "sgv2.voicing.j316", "MacBook Pro Speakers", props)
++	card := newVirtualCard(46, "sgv2.voicing.j316", "MacBook Pro Speakers", props, pulse.DirectionSink)
+ 	assert.True(t, card.isVirtual())
+ 	assert.Equal(t, virtualCardId(46), card.Id)
+ 	assert.Equal(t, "Built-in Audio", card.Name)
+@@ -98,7 +98,7 @@ func Test_newVirtualCard(t *testing.T) {
+ 	assert.Equal(t, PortTypeBuiltin, iconPortType(card, &port))
+ 
+ 	// A sink that is not presented as speakers keeps its own description.
+-	other := newVirtualCard(47, "effect_input.eq", "Equalizer", nil)
++	other := newVirtualCard(47, "effect_input.eq", "Equalizer", nil, pulse.DirectionSink)
+ 	assert.Equal(t, virtualCardDisplayName, other.Name)
+ 	assert.Equal(t, "Equalizer", other.Ports[0].Description)
+ 	otherPort := other.Ports[0]
+@@ -109,3 +109,48 @@ func Test_newVirtualCard(t *testing.T) {
+ 	var none *Card
+ 	assert.False(t, none.isVirtual())
+ }
++
++func filterSource() *pulse.Source {
++	return &pulse.Source{
++		Index:       65,
++		Name:        "sgv2.mic.j316",
++		Description: "MacBook Pro Microphone",
++		Card:        math.MaxUint32,
++		Proplist: map[string]string{
++			propNodeLinkGroup:  "filter-chain-1-3",
++			propDeviceIconName: iconNameMicrophone,
++		},
++	}
++}
++
++func Test_virtualInputSource(t *testing.T) {
++	assert.True(t, isVirtualInputSource(filterSource()))
++	assert.False(t, isVirtualInputSource(nil))
++
++	// The monitor of a sink, even of a filter sink.
++	source := filterSource()
++	source.Name = "sgv2.voicing.j316.monitor"
++	assert.False(t, isVirtualInputSource(source))
++	source = filterSource()
++	source.Proplist[propDeviceClass] = "monitor"
++	assert.False(t, isVirtualInputSource(source))
++
++	// Backed by a real card.
++	source = filterSource()
++	source.Card = 801
++	assert.False(t, isVirtualInputSource(source))
++
++	source = filterSource()
++	decorateVirtualSource(source)
++	assert.Equal(t, virtualCardId(65), source.Card)
++	assert.Equal(t, "sgv2.mic.j316", source.ActivePort.Name)
++	assert.Equal(t, "Internal Microphone", source.ActivePort.Description)
++	assert.True(t, isVirtualInputSource(source))
++
++	card := newVirtualCard(65, "sgv2.mic.j316", "MacBook Pro Microphone", filterSource().Proplist,
++		pulse.DirectionSource)
++	assert.Equal(t, "Built-in Audio", card.Name)
++	port, err := card.Ports.Get("sgv2.mic.j316", pulse.DirectionSource)
++	assert.NoError(t, err)
++	assert.Equal(t, PortTypeBuiltin, DetectPortType(card.core, &port))
++}
