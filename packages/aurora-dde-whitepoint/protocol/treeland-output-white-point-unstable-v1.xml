@@ -1,0 +1,108 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<protocol name="treeland_output_white_point_unstable_v1">
+    <copyright><![CDATA[
+    SPDX-FileCopyrightText: 2026 aurora-silicon-dde contributors
+    SPDX-License-Identifier: MIT
+    ]]></copyright>
+
+    <description summary="transient white point of the outputs">
+        Warning! The protocol described in this file is not fully
+        stable. Backward-incompatible changes should be avoided but
+        are not guaranteed; any backward-incompatible change must bump
+        the version number in the protocol and interface names and
+        reset the interface version.
+
+        This protocol lets a client that follows a sensor, such as an ambient
+        light sensor that reports the colour of the light, move the white
+        point of the outputs without touching the color temperature the user
+        chose.
+
+        The color temperature of treeland_output_picture_control_v2 is a
+        persistent, per-output setting (night light). The white point of this
+        protocol is a second, transient value. The compositor shows the warmer
+        (lower) of the two on each output, so the white point never makes an
+        output cooler than its color temperature asks for. The white point is
+        never stored, is never reported by
+        treeland_output_picture_control_v2.color_temperature, and goes away
+        with the object that set it.
+
+        The terms "must", "must not", "should", and "may" in this document are
+        to be interpreted as described in RFC 2119.
+    </description>
+
+    <interface name="treeland_output_white_point_manager_v1" version="1">
+        <description summary="white point of all outputs">
+            A global that sets one white point for all outputs of the session.
+
+            There is one white point per session. When several clients bind
+            this interface, the most recent set_temperature or unset request
+            wins.
+        </description>
+
+        <enum name="error">
+            <entry name="invalid_temperature" value="0"
+                summary="the temperature is outside the valid range [1000, 20000]" />
+        </enum>
+
+        <enum name="state">
+            <description summary="what became of the white point">
+                The state of the white point of the session, as seen by this
+                object.
+            </description>
+            <entry name="unset" value="0"
+                summary="no white point is set" />
+            <entry name="applied" value="1"
+                summary="at least one output takes the white point into account" />
+            <entry name="unsupported" value="2"
+                summary="a white point is set, but no output can adjust its colors, or the session is not active" />
+        </enum>
+
+        <request name="destroy" type="destructor">
+            <description summary="destroy the white point manager object">
+                Destroy the object. If the white point of the session was last
+                set through this object, it is removed, as if unset had been
+                sent. This also happens when the client disconnects, so a
+                client that goes away never leaves a tint behind.
+            </description>
+        </request>
+
+        <request name="set_temperature">
+            <description summary="set the white point">
+                Set the white point of all outputs, as a color temperature in
+                Kelvin on the same scale as
+                treeland_output_picture_control_v2.set_color_temperature. It
+                takes effect immediately; there is no commit.
+
+                On each output the compositor applies the lower of this value
+                and the color temperature of the output. Outputs that cannot
+                adjust their colors ignore it. Outputs that appear later take
+                it over.
+
+                Valid range is [1000, 20000] Kelvin. A value outside this
+                range is rejected with the invalid_temperature protocol error.
+
+                Clients that fade the white point should not send more than a
+                few tens of requests per second.
+            </description>
+            <arg name="temperature" type="uint"
+                summary="white point as a color temperature in Kelvin, in the range [1000, 20000]" />
+        </request>
+
+        <request name="unset">
+            <description summary="remove the white point">
+                Remove the white point of the session. Every output goes back
+                to its own color temperature.
+            </description>
+        </request>
+
+        <event name="state">
+            <description summary="state of the white point">
+                Sent in response to set_temperature and unset whenever the
+                state differs from the one this object reported last, and
+                once after the first of these requests. A client can use it
+                to tell whether its requests have any effect.
+            </description>
+            <arg name="state" type="uint" enum="state" />
+        </event>
+    </interface>
+</protocol>

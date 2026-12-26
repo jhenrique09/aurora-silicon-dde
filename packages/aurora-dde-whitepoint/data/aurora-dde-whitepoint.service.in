@@ -1,0 +1,22 @@
+[Unit]
+Description=Screen white point that follows the ambient light (Treeland)
+PartOf=graphical-session.target
+After=graphical-session.target
+# Only where a light sensor reports the colour of the light
+ConditionPathExistsGlob=/sys/bus/iio/devices/iio:device*/in_colortemp_input
+
+[Service]
+ExecStart=@bindir@/aurora-dde-whitepoint run
+# The service exits with an error when it loses the compositor, and cleanly
+# when there is no Wayland compositor to begin with.
+Restart=on-failure
+RestartSec=2
+Slice=background.slice
+NoNewPrivileges=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+RestrictRealtime=yes
+SystemCallArchitectures=native
+
+[Install]
+WantedBy=graphical-session.target
