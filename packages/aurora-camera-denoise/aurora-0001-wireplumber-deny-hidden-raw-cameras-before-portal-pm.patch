@@ -1,0 +1,166 @@
+From 19db3ebbc71ce8f83eaad15fb781729c1c4e6be2 Mon Sep 17 00:00:00 2001
+From: aurora-silicon-dde <noreply@invalid>
+Date: Sat, 26 Dec 2026 08:46:59 -0300
+Subject: [PATCH 1/3] wireplumber: deny hidden raw cameras before portal_pm on
+ WirePlumber < 0.5.20
+
+Perm.INVALID was added to the Lua Perm table in WirePlumber 0.5.20, not
+0.5.16: 0.5.14 to 0.5.19 all lack it. On those releases portal_pm falls
+back to Perm.ALL as its default, so the permission manager sends
+{ PW_ID_ANY, all } ahead of the per-object entries.
+pw_impl_client_update_permissions() applies the array in order: a
+Camera portal client is told about the hidden raw node and, in the same
+batch, that it is gone. libwebrtc then frees a node that never got its
+info event, and Firefox and Electron crash in pw_node_info_free(NULL),
+as before the Perm.INVALID change. Fedora 45 ships WirePlumber 0.5.19.
+
+When PipeWire applies the default it skips the globals that already
+have an entry of their own. So when Perm.INVALID is missing, deny the
+hidden raw nodes on the client from the select-access hook, before
+portal_pm is handed out. The client then never sees them. The
+conditions are the ones under which portal_pm hides the raw node (an
+app_id and the Camera role), so clients it passes through are not
+touched, and portal_pm overwrites the entry as before when the filter
+stops. Nothing changes where Perm.INVALID exists.
+
+Clients on the plain socket are not covered: module-access grants them
+everything before WirePlumber sees them.
+
+Suite 3 of tests/check-hide-raw-camera.lua now runs the portal hook and
+checks which clients get the entry; it fails on the previous script.
+Suite 1 checks that the hook sets no client permissions when
+Perm.INVALID is available.
+
+Fixes: https://github.com/aurora-silicon/camera-denoise/issues/51
+---
+ data/aurora-hide-raw-camera.lua | 24 ++++++++++++++---
+ tests/check-hide-raw-camera.lua | 48 +++++++++++++++++++++++++++++++--
+ 2 files changed, 67 insertions(+), 5 deletions(-)
+
+diff --git a/data/aurora-hide-raw-camera.lua b/data/aurora-hide-raw-camera.lua
+index 9f750e8..013aa7f 100644
+--- a/data/aurora-hide-raw-camera.lua
++++ b/data/aurora-hide-raw-camera.lua
+@@ -172,10 +172,18 @@ if PermissionManager ~= nil and SimpleEventHook ~= nil then
+ 
+   -- Leave PW_ID_ANY untouched when Perm.INVALID is available because the portal
+   -- restricts default permissions on the remotes it hands to apps (mirroring
+-  -- WirePlumber's find-portal-access.lua). Older WirePlumber releases with
+-  -- PermissionManager (0.5.14-0.5.15) do not define Perm.INVALID (nil), where
+-  -- passing nil raises a Lua runtime error; fall back to Perm.ALL there.
++  -- WirePlumber's find-portal-access.lua). WirePlumber releases with
++  -- PermissionManager before 0.5.20 (0.5.14-0.5.19) do not define
++  -- Perm.INVALID (nil), where passing nil raises a Lua runtime error; fall
++  -- back to Perm.ALL there.
+   local portal_passthrough = Perm.INVALID or Perm.ALL
++  -- With that fallback the permission manager sends PW_ID_ANY = all ahead of
++  -- the per-object entries, and PipeWire applies them in order: the client
++  -- is told about a hidden raw node and, in the same batch, that it is gone.
++  -- libwebrtc (Firefox, Electron) crashes on that pair. PipeWire skips the
++  -- globals that already have their own entry when it applies the default,
++  -- so the portal hook below denies the hidden raw nodes first.
++  local deny_raw_before_attach = Perm.INVALID == nil
+   portal_pm = PermissionManager ()
+   portal_pm:set_default_permissions (portal_passthrough)
+ 
+@@ -266,6 +274,16 @@ if PermissionManager ~= nil and SimpleEventHook ~= nil then
+           is_exempt_client (p) then
+         return
+       end
++      if deny_raw_before_attach then
++        -- Same conditions as the raw-node branch of the portal_pm match
++        local media_roles = client:get_property ("pipewire.access.portal.media_roles")
++        if client:get_property ("pipewire.access.portal.app_id") ~= nil and
++            media_roles ~= nil and has_camera_role (media_roles) then
++          for _, raw_id in pairs (hidden_ids) do
++            client:update_permissions { [raw_id] = "-" }
++          end
++        end
++      end
+       log:info (client, string.format (
+           "Using aurora portal camera PM for client '%s'",
+           tostring (client:get_property ("application.name"))))
+diff --git a/tests/check-hide-raw-camera.lua b/tests/check-hide-raw-camera.lua
+index eb80f68..19a966e 100644
+--- a/tests/check-hide-raw-camera.lua
++++ b/tests/check-hide-raw-camera.lua
+@@ -439,6 +439,15 @@ do
+ 
+   -- 5. Filter restarts: raw hidden again, portal grant preserved
+   nodes_om_ref:add (filter_node)
++  local portal_host_late = make_client {
++    ["pipewire.access"] = "portal",
++    ["pipewire.access.portal.app_id"] = "",
++    ["pipewire.access.portal.media_roles"] = "Camera",
++    ["application.name"] = "Firefox",
++  }
++  assert_eq (run_select_access (portal_hook, portal_host_late, nil), pm_portal, "late host portal -> portal_pm")
++  assert_eq (next (portal_host_late.perms), nil,
++    "no client permissions set by the hook when Perm.INVALID leaves PW_ID_ANY untouched")
+   assert_eq (pm_default:eval (unrestricted, raw_node), Perm.NONE, "unrestricted raw re-hidden")
+   assert_eq (pm_portal:eval (portal_host_firefox, raw_node), Perm.NONE, "host portal raw re-hidden")
+   assert_eq (pm_portal:eval (portal_sandboxed_allowed, filter_node), Perm.ALL, "allowed portal filter kept")
+@@ -575,11 +584,11 @@ do
+ end
+ 
+ -- ============================================================================
+--- Suite 3: WirePlumber 0.5.14-0.5.15 PermissionManager (Perm.INVALID == nil)
++-- Suite 3: WirePlumber 0.5.14-0.5.19 PermissionManager (Perm.INVALID == nil)
+ -- ============================================================================
+ do
+   Perm = { NONE = 0, RX = 5, ALL = 510 }
+-  assert_eq (Perm.INVALID, nil, "WP 0.5.14-0.5.15 Perm.INVALID is nil")
++  assert_eq (Perm.INVALID, nil, "WP 0.5.14-0.5.19 Perm.INVALID is nil")
+   Features = { ALL = 1 }
+   Log = {
+     open_topic = function ()
+@@ -704,11 +713,46 @@ do
+   assert_eq (pm_portal:eval (portal_daemon, raw_node), Perm.ALL,
+     "wp0515 portal daemon passthrough while hidden")
+ 
++  -- The Perm.ALL default would show the hidden raw node to a Camera portal
++  -- client and remove it again in the same batch. The portal hook has to
++  -- deny it on the client before it hands out portal_pm.
++  local portal_hook = registered_hooks ["client/aurora-portal-camera-access"]
++  for _, c in ipairs { portal_host_cam, portal_allowed, portal_denied } do
++    assert_eq (c.perms [100], nil, "wp0515 raw untouched before select-access")
++    assert_eq (run_select_access (portal_hook, c, nil), pm_portal, "wp0515 camera portal -> portal_pm")
++    assert_eq (c.perms [100], "-", "wp0515 raw denied before portal_pm is attached")
++    assert_eq (c.perms [200], nil, "wp0515 filter left to portal_pm")
++  end
++  -- Clients portal_pm passes through keep seeing the raw node
++  for _, c in ipairs { portal_host_screencast, portal_no_appid, portal_no_roles } do
++    assert_eq (run_select_access (portal_hook, c, nil), pm_portal, "wp0515 other portal -> portal_pm")
++    assert_eq (c.perms [100], nil, "wp0515 raw not denied for a passthrough client")
++  end
++  assert_eq (run_select_access (portal_hook, portal_daemon, nil), nil, "wp0515 portal daemon untouched")
++  assert_eq (portal_daemon.perms [100], nil, "wp0515 raw not denied for the portal daemon")
++  -- A permission manager chosen by an earlier hook is left alone
++  local portal_other_pm = make_client {
++    ["pipewire.access"] = "portal",
++    ["pipewire.access.portal.app_id"] = "",
++    ["pipewire.access.portal.media_roles"] = "Camera",
++  }
++  local existing_pm = {}
++  assert_eq (run_select_access (portal_hook, portal_other_pm, existing_pm), existing_pm,
++    "wp0515 config PM preserved")
++  assert_eq (portal_other_pm.perms [100], nil, "wp0515 raw not denied under another PM")
++
+   nodes_om_ref:remove (filter_node)
+   assert_eq (pm_default:eval (unrestricted, raw_node), Perm.ALL, "wp0515 unrestricted raw restored")
+   assert_eq (pm_portal:eval (portal_host_cam, raw_node), Perm.ALL, "wp0515 host camera raw restored")
+   assert_eq (pm_portal:eval (portal_allowed, raw_node), Perm.ALL, "wp0515 allowed camera raw restored")
+   assert_eq (pm_portal:eval (portal_denied, raw_node), Perm.NONE, "wp0515 denied camera stays denied")
++  local portal_late_cam = make_client {
++    ["pipewire.access"] = "portal",
++    ["pipewire.access.portal.app_id"] = "",
++    ["pipewire.access.portal.media_roles"] = "Camera",
++  }
++  assert_eq (run_select_access (portal_hook, portal_late_cam, nil), pm_portal, "wp0515 late camera portal -> portal_pm")
++  assert_eq (portal_late_cam.perms [100], nil, "wp0515 raw not denied while no filter runs")
+ end
+ 
+ -- ============================================================================
+-- 
+2.56.1
+

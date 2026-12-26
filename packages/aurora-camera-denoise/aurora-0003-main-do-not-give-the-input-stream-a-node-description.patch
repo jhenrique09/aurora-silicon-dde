@@ -1,0 +1,38 @@
+From 1f076f9421b98a9d5aeb25d2193e3e70969e80ff Mon Sep 17 00:00:00 2001
+From: aurora-silicon-dde <noreply@invalid>
+Date: Sat, 26 Dec 2026 10:39:35 -0300
+Subject: [PATCH 3/3] main: do not give the input stream a node.description
+
+The filter's capture stream had media.role = Camera and a
+node.description ("Camera denoise input"). libwebrtc takes every node
+with those two properties for a camera, whatever its media.class, so
+Firefox lists the stream as a second camera for as long as the filter
+is streaming, and lets the user pick it.
+
+A portal client can only see the stream where it sees every node. That
+is the case on WirePlumber 0.5.14 to 0.5.19, where Perm.INVALID does
+not exist and portal_pm falls back to Perm.ALL as its default. Fedora
+45 ships 0.5.19.
+
+Drop the description. Nothing in the tree reads it: --ctl and the tests
+match the stream by node.name. The role is left as it is.
+
+---
+ src/main.c | 1 -
+ 1 file changed, 1 deletion(-)
+
+diff --git a/src/main.c b/src/main.c
+index d0fe5f3..2e2aed3 100644
+--- a/src/main.c
++++ b/src/main.c
+@@ -650,7 +650,6 @@ static int cam_start_input(struct cam *c)
+ 				  PW_KEY_MEDIA_CATEGORY, "Capture",
+ 				  PW_KEY_MEDIA_ROLE, "Camera",
+ 				  PW_KEY_NODE_NAME, "aurora_camera_denoise.input",
+-				  PW_KEY_NODE_DESCRIPTION, "Camera denoise input",
+ 				  PW_KEY_TARGET_OBJECT, c->src_name,
+ 				  PW_KEY_NODE_DONT_RECONNECT, "true",
+ 				  OWN_PROP, "input", NULL);
+-- 
+2.56.1
+

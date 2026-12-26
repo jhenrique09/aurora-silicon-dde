@@ -1,0 +1,77 @@
+From c6835d68f5adf3baa3faffc17899871b93b457e4 Mon Sep 17 00:00:00 2001
+From: aurora-silicon-dde <noreply@invalid>
+Date: Sat, 26 Dec 2026 10:46:27 -0300
+Subject: [PATCH 2/3] wireplumber: do not deny the raw camera when a config
+ rule sets default permissions
+
+A rule in access.rules can give portal clients their own
+default_permissions. apply-access then applies those and does not
+attach the permission manager chosen in select-access, so portal_pm
+never manages the client. The denial written before the attach would
+stay on the client after the filter has stopped, and the application
+would have no camera until it connects again.
+
+Deny the hidden raw nodes only when the event has no default
+permissions, that is when portal_pm will really be attached.
+
+Found in review by kaczordodgers.
+
+---
+ data/aurora-hide-raw-camera.lua |  5 ++++-
+ tests/check-hide-raw-camera.lua | 14 +++++++++++++-
+ 2 files changed, 17 insertions(+), 2 deletions(-)
+
+diff --git a/data/aurora-hide-raw-camera.lua b/data/aurora-hide-raw-camera.lua
+index 013aa7f..ccda657 100644
+--- a/data/aurora-hide-raw-camera.lua
++++ b/data/aurora-hide-raw-camera.lua
+@@ -274,7 +274,10 @@ if PermissionManager ~= nil and SimpleEventHook ~= nil then
+           is_exempt_client (p) then
+         return
+       end
+-      if deny_raw_before_attach then
++      -- apply-access prefers default permissions set by a config rule and
++      -- then never attaches portal_pm, so nothing would lift the denial.
++      if deny_raw_before_attach and
++          event:get_data ("default-permissions") == nil then
+         -- Same conditions as the raw-node branch of the portal_pm match
+         local media_roles = client:get_property ("pipewire.access.portal.media_roles")
+         if client:get_property ("pipewire.access.portal.app_id") ~= nil and
+diff --git a/tests/check-hide-raw-camera.lua b/tests/check-hide-raw-camera.lua
+index 19a966e..799e35a 100644
+--- a/tests/check-hide-raw-camera.lua
++++ b/tests/check-hide-raw-camera.lua
+@@ -53,10 +53,12 @@ local function interest_matches (interest, obj)
+   return true
+ end
+ 
+-local function run_select_access (hook, client, initial_pm, effective_access)
++local function run_select_access (hook, client, initial_pm, effective_access,
++    default_permissions)
+   local data = {
+     ["permission-manager"] = initial_pm,
+     ["effective-access"] = effective_access,
++    ["default-permissions"] = default_permissions,
+   }
+   local ev = {
+     get_subject = function () return client end,
+@@ -740,6 +742,16 @@ do
+   assert_eq (run_select_access (portal_hook, portal_other_pm, existing_pm), existing_pm,
+     "wp0515 config PM preserved")
+   assert_eq (portal_other_pm.perms [100], nil, "wp0515 raw not denied under another PM")
++  -- With default permissions from a config rule, apply-access does not attach
++  -- portal_pm, so a denial here would outlive the filter
++  local portal_config_perms = make_client {
++    ["pipewire.access"] = "portal",
++    ["pipewire.access.portal.app_id"] = "",
++    ["pipewire.access.portal.media_roles"] = "Camera",
++  }
++  run_select_access (portal_hook, portal_config_perms, nil, nil, "all")
++  assert_eq (portal_config_perms.perms [100], nil,
++    "wp0515 raw not denied under config default permissions")
+ 
+   nodes_om_ref:remove (filter_node)
+   assert_eq (pm_default:eval (unrestricted, raw_node), Perm.ALL, "wp0515 unrestricted raw restored")
+-- 
+2.56.1
+
