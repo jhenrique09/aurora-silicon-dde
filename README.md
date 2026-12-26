@@ -56,7 +56,7 @@ On the test machine, in the Treeland session:
 | Touch ID | Enrollment in the Control Center, `sudo`, polkit dialogs and the lock screen. The login screen asks for the password only, on purpose: a session that a fingerprint started could not unlock the keyring |
 | Displays | Main screen selector, Identify and readable monitor names in the Control Center |
 | About page | The Control Center shows the name, edition, logo and site of Aurora, from `os-release`, and "Treeland (Wayland)" as the display server |
-| Screen recorder | Works, encoded in software. The video stutters a little; not looked into |
+| Screen recorder | Works, encoded in software. The fix for the stuttering video is in `.aurora3` and still has to be confirmed in a real recording |
 | System monitor | Sensors page (temperatures, fan speeds, power) and CPU temperature. GPU usage is missing: the kernel driver does not report it for this GPU firmware ([aurora-silicon/linux#8620](https://github.com/aurora-silicon/linux/issues/8620)) |
 | Keyboard | Mission Control key opens the multitasking view; screenshot keys |
 | Vulkan renderer | In use. With the `dde-wlroots` of this repository Treeland finds the GPU by itself; the drop-in for `treeland.service` that named the render node was removed and is not needed anymore. `aurora-dde-platform-vulkan`, which looks the node up at every start, was built and not installed |
@@ -75,8 +75,11 @@ What does not, yet:
   [aurora-silicon/linux#8620](https://github.com/aurora-silicon/linux/issues/8620); the kernel
   changes for it are [#8622](https://github.com/aurora-silicon/linux/pull/8622), which is merged, and
   [#8638](https://github.com/aurora-silicon/linux/pull/8638) and [#8639](https://github.com/aurora-silicon/linux/pull/8639), which are open.
-- **Recorded video stutters a little.** The screen recorder encodes in
-  software; the cause was not looked into.
+- **The fix for stuttering recordings is not confirmed yet.** The recorder
+  read each frame out of GPU memory through a CPU mapping that is not cached,
+  which gave about three new frames per second at 2560x1440. Since `.aurora3`
+  it reads the frame back through the GPU. The conversion was tested on the
+  GPU of the test Mac; a real recording was not made yet.
 - **The Force Touch settings were not exercised.** The test Mac has a
   trackpad they do not apply to, so only the hidden page was checked.
 
@@ -135,7 +138,7 @@ The patches are described in the README of each package.
 | [dde-daemon](packages/dde-daemon/README.md) | `6.3.2-1.aurora5` | Speakers and internal microphone behind a PipeWire filter chain | First patch: [linuxdeepin/dde-daemon#1368](https://github.com/linuxdeepin/dde-daemon/pull/1368) |
 | [dde-polkit-agent](packages/dde-polkit-agent/README.md) | `6.0.25-3.aurora1` | Fingerprint reader messages in the authentication dialog | Not yet |
 | [dde-services](packages/dde-services/README.md) | `6.3.2-0.1.20261225gitfa9f2bf.aurora1` | Brightness keys and power saving brightness on Treeland | [linuxdeepin/dde-services#260](https://github.com/linuxdeepin/dde-services/pull/260), [Fedora-Remix-DDE/Deepin-Desktop-Environment#3](https://github.com/Fedora-Remix-DDE/Deepin-Desktop-Environment/pull/3) |
-| [deepin-screen-recorder](packages/deepin-screen-recorder/README.md) | `6.7.4-4.aurora2` | Recording on Treeland: start from the dock, encoder without libx264, stop from the dock timer, system audio | [Fedora-Remix-DDE/Deepin-Desktop-Environment#3](https://github.com/Fedora-Remix-DDE/Deepin-Desktop-Environment/pull/3). One patch is an upstream backport |
+| [deepin-screen-recorder](packages/deepin-screen-recorder/README.md) | `6.7.4-4.aurora3` | Recording on Treeland: start from the dock, encoder without libx264, stop from the dock timer, system audio, frames read back through the GPU | [Fedora-Remix-DDE/Deepin-Desktop-Environment#3](https://github.com/Fedora-Remix-DDE/Deepin-Desktop-Environment/pull/3) for the first four patches. One patch is an upstream backport |
 | [deepin-system-monitor](packages/deepin-system-monitor/README.md) | `6.5.53-1.aurora4` | Sensors page, CPU temperature and a GPU usage graph | Not yet |
 | [deepin-terminal](packages/deepin-terminal/README.md) | `6.5.43-3` | Color schemes missing from the package (spec only) | [Fedora-Remix-DDE/Deepin-Desktop-Environment#2](https://github.com/Fedora-Remix-DDE/Deepin-Desktop-Environment/pull/2) |
 

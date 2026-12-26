@@ -1,6 +1,6 @@
 Name:           deepin-screen-recorder
 Version:        6.7.4
-Release:        4%{?dist}.aurora2
+Release:        4%{?dist}.aurora3
 Summary:        Screen capture and recording tool for the Deepin desktop
 License:        GPL-3.0-or-later AND LGPL-3.0-or-later AND MIT AND CC-BY-4.0 AND CC0-1.0
 URL:            https://github.com/linuxdeepin/deepin-screen-recorder
@@ -22,6 +22,10 @@ Patch102:       https://raw.githubusercontent.com/jhenrique09/aurora-silicon-dde
 # Outside Deepin the audio service was never initialized, so recordings had
 # no system audio.
 Patch103:       https://raw.githubusercontent.com/jhenrique09/aurora-silicon-dde/refs/heads/main/packages/deepin-screen-recorder/aurora-0004-utils-treat-every-qt6-build-as-v23.patch
+# Recordings were choppy on Apple GPUs: each frame was read out of GPU memory
+# through an uncached CPU mapping, about three new frames per second at
+# 2560x1440. Read it back through the GPU instead.
+Patch104:       https://raw.githubusercontent.com/jhenrique09/aurora-silicon-dde/refs/heads/main/packages/deepin-screen-recorder/aurora-0005-capture-read-linear-dma-buf-frames-back-through-the-gpu.patch
 
 BuildRequires:  gcc-c++
 BuildRequires:  make

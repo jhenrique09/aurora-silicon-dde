@@ -6,9 +6,11 @@ and how to build them.
 
 ## Aurora Silicon DDE changes
 
-Packaged as `deepin-screen-recorder 6.7.4-4.aurora2`. Screen recording in a Treeland session. `aurora-0001` is a backport of upstream commit 05be16b, which is newer than 6.7.4.
+Packaged as `deepin-screen-recorder 6.7.4-4.aurora3`. Screen recording in a Treeland session. `aurora-0001` is a backport of upstream commit 05be16b, which is newer than 6.7.4.
 
-The four patches are proposed to the Remix as [Fedora-Remix-DDE/Deepin-Desktop-Environment#3](https://github.com/Fedora-Remix-DDE/Deepin-Desktop-Environment/pull/3).
+The first four patches are proposed to the Remix as [Fedora-Remix-DDE/Deepin-Desktop-Environment#3](https://github.com/Fedora-Remix-DDE/Deepin-Desktop-Environment/pull/3).
+
+`aurora-0005` is not part of that pull request. Recordings were choppy on Apple GPUs because each frame was read out of GPU memory through a CPU mapping that is not cached: about three new frames per second at 2560x1440. The patch reads the frame back through the GPU and keeps the CPU mapping as the fallback.
 
 ### Patch100: [`aurora-0001-backport-repair-treeland-recording-session-lifecycle.patch`](aurora-0001-backport-repair-treeland-recording-session-lifecycle.patch)
 
@@ -52,3 +54,14 @@ connects to org.deepin.dde.Audio1, the system audio device is reported
 as unavailable and a recording set to "microphone and system audio"
 keeps the microphone only. voiceVolumeWatcher falls back to the V20
 service name, which does not exist either.
+
+### Patch104: [`aurora-0005-capture-read-linear-dma-buf-frames-back-through-the-gpu.patch`](aurora-0005-capture-read-linear-dma-buf-frames-back-through-the-gpu.patch)
+
+**capture: read LINEAR DMA-BUF frames back through the GPU first**
+
+convertDma() reads a LINEAR DMA-BUF through gbm_bo_map() and swaps red
+and blue one pixel at a time, straight out of the mapping. That mapping
+is not always cached. On Apple GPUs (Mesa asahi) it reads at about
+230 MB/s: one 2560x1440 frame takes 275 ms and one 3456x2234 frame
+580 ms, so a 24 fps recording gets about three new frames per second
+and repeats the previous frame in all the other slots.
