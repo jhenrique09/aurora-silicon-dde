@@ -1,0 +1,35 @@
+From: aurora-silicon-dde <noreply@invalid>
+Subject: [PATCH] display: take the primary screen from the model, not currentValue
+
+The "Main Screen" combo box sets textRole but no valueRole, and its
+onActivated handler assigned ComboBox.currentValue to
+dccData.primaryScreen. With Qt 6.12 currentValue is undefined for this
+model, so every selection failed with
+
+    DisplayMain.qml:482: Error: Cannot assign [undefined] to dccV25::DccScreen*
+
+and the request never reached the compositor: the combo box showed the
+new choice while the primary output stayed unchanged.
+
+Use the activated index to fetch the screen object from the model, the
+same way indexOfScreen() already reads it.
+---
+--- a/src/plugin-display/qml/DisplayMain.qml
++++ b/src/plugin-display/qml/DisplayMain.qml
+@@ -477,9 +477,13 @@
+                 }
+ 
+                 currentIndex: dccData.primaryScreen ? indexOfScreen(dccData.primaryScreen) : -1
+-                onActivated: {
+-                    if (dccData.primaryScreen !== currentValue) {
+-                        dccData.primaryScreen = currentValue
++                onActivated: function (index) {
++                    // No valueRole is set, so currentValue is undefined on
++                    // recent Qt and the assignment below used to throw.
++                    // Take the screen object from the model instead.
++                    var screen = model[index]
++                    if (screen && dccData.primaryScreen !== screen) {
++                        dccData.primaryScreen = screen
+                     }
+                 }
+             }

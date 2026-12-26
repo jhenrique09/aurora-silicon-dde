@@ -1,0 +1,35 @@
+From: aurora-silicon-dde <noreply@invalid>
+Subject: [PATCH] display: match the Qt screen by connector name first
+
+getQtScreen() maps a display-module screen to a QScreen by comparing
+position and "logical size * devicePixelRatio" against the mode size.
+On Wayland QScreen::devicePixelRatio is the integer wl_output scale, so
+an output with a fractional scale never matches: a 2560x1440 monitor at
+150% is 1706x960 with devicePixelRatio 2, i.e. 3412x1920.
+
+When the lookup returns null the caller's window lands on whatever
+output the compositor picks. With "Identify" the label of the external
+monitor was shown on the internal panel and nothing appeared on the
+monitor itself.
+
+Look the screen up by name first and keep the geometry test as a
+fallback.
+---
+--- a/src/plugin-display/qml/DisplayMain.qml
++++ b/src/plugin-display/qml/DisplayMain.qml
+@@ -98,6 +98,15 @@
+         return model.length - 1
+     }
+     function getQtScreen(screen) {
++        // Prefer the connector name. The geometry test below compares
++        // logical size * integer devicePixelRatio with the mode size, which
++        // never matches an output using a fractional scale (2560x1440 at
++        // 150% is 1706x960 with devicePixelRatio 2).
++        for (var named of Qt.application.screens) {
++            if (screen.name && named.name === screen.name) {
++                return named
++            }
++        }
+         for (var s of Qt.application.screens) {
+             if (s.virtualX === screen.x && s.virtualY === screen.y && (Math.abs(s.width * s.devicePixelRatio - screen.width) < 1) && (Math.abs(s.height * s.devicePixelRatio - screen.height) < 1)) {
+                 return s

@@ -1,0 +1,130 @@
+From: aurora-silicon-dde <noreply@invalid>
+Date: Sat, 26 Dec 2026 14:00:00 -0300
+Subject: [PATCH] authentication: accept the default names when renaming
+
+The name field only takes ASCII letters, digits, Chinese characters and
+underscores, up to 15 of them.  Many of the translated default names break
+that rule: "Impressão digital 1" has spaces, an accent and 19 characters.
+Clicking the pencil and leaving the field without a change turned it red
+for three seconds, and no name with an accent, or in Cyrillic, Greek or
+Arabic, could be typed at all.
+
+- Do not check a name that was not changed.
+- Take letters of any script, spaces and hyphens, up to 32 characters.
+  Punctuation, symbols and control characters are still dropped.  QML
+  regular expressions silently fail on \p{L}, hence the list of ranges.
+- Trim the name.
+- After a refused name, stay in edit mode only while the field has the
+  focus.  It used to stay editable, with the finger hidden, after the
+  focus had moved on.
+
+The messages keep their translations: only the number in them changes.
+---
+ .../qml/AuthenticationMain.qml                     | 44 ++++++++++++++--------
+ 1 file changed, 28 insertions(+), 16 deletions(-)
+
+diff --git a/src/plugin-authentication/qml/AuthenticationMain.qml b/src/plugin-authentication/qml/AuthenticationMain.qml
+index 23fb4a2..d901efa 100644
+--- a/src/plugin-authentication/qml/AuthenticationMain.qml
++++ b/src/plugin-authentication/qml/AuthenticationMain.qml
+@@ -151,7 +151,16 @@ DccObject {
+                         D.LineEdit {
+                             Accessible.id: "AuthenticationMain_LineEdit"
+                             id: nameEditor
+-                            property int maxLength: 15
++                            // The default names must fit: "Impressão
++                            // digital 10" has 20 characters.
++                            property int maxLength: 32
++                            // Letters of any script, digits, spaces, "_" and
++                            // "-" may be used.  QML regular expressions have no
++                            // \p{L}, so list what is refused instead: control
++                            // characters, punctuation and symbols.
++                            readonly property var refusedChars: /[\u0000-\u001f!-,.\/:-@\[-^`\u007b-\u00a9\u00ab-\u00b4\u00b6-\u00b9\u00bb-\u00bf\u00d7\u00f7\u2000-\u2bff\u3000-\u3004\u3008-\u3020\ud800-\uf8ff\ufe00-\ufe6f\ufeff-\uff0f\ufff0-\uffff]/g
++                            // The translations have the old limit in the text.
++                            readonly property string tooLongText: qsTr("No more than 15 characters").replace("15", maxLength)
+                             Layout.leftMargin: 10
+                             Layout.rightMargin: 10
+                             Layout.fillWidth: true
+@@ -200,13 +209,12 @@ DccObject {
+                                 }
+                                 // 实时检测：过滤非法字符并限制长度
+                                 var filteredText = text;
+-                                // 过滤非法字符（只允许字母、数字、中文、下划线）
+-                                filteredText = filteredText.replace(/[^A-Za-z0-9\u4e00-\u9fa5_]/g, "");
++                                filteredText = filteredText.replace(refusedChars, "");
+ 
+                                 // 检查是否超长
+                                 if (filteredText.length > maxLength) {
+                                     nameEditPanel.showAlert = true
+-                                    nameEditPanel.alertText = qsTr("No more than 15 characters")
++                                    nameEditPanel.alertText = tooLongText
+                                     filteredText = filteredText.slice(0, maxLength);
+                                 }
+ 
+@@ -224,31 +232,35 @@ DccObject {
+                                     nameEditPanel.showAlert = false
+                                 }
+ 
+-                                if (!checkInputInvalid()) {
++                                var newName = text.trim();
++                                // An untouched name is never wrong: it may come
++                                // from elsewhere and not follow the rules here.
++                                if (newName !== modelData && !checkInputInvalid(newName)) {
+                                     text = modelData;
+                                     nameEditor.text = Qt.binding(function() {
+                                         return modelData
+                                     })
++                                    // Stay in the field only if it has the focus
++                                    readOnly = !activeFocus;
+                                     return;
+                                 }
+                                 readOnly = true;
+-                                if (modelData !== nameEditor.text) {
+-                                    layout.requestRename(modelData, nameEditor.text);
++                                if (modelData !== newName) {
++                                    layout.requestRename(modelData, newName);
+                                 }
+                                 nameEditor.text = Qt.binding(function() {
+                                     return modelData
+                                 })
+                             }
+ 
+-                            function checkInputInvalid() {
+-                                var isEmpty = nameEditor.text.length === 0;
++                            function checkInputInvalid(newName) {
++                                var isEmpty = newName.length === 0;
+                                 if (isEmpty) {
+                                     return false
+                                 }
+ 
+-                                var reg = /^[A-Za-z0-9\u4e00-\u9fa5_]+$/;
+-                                var isValid = reg.test(nameEditor.text);
+-                                var isOverLength = nameEditor.text.length > maxLength;
++                                var isValid = newName.search(refusedChars) < 0;
++                                var isOverLength = newName.length > maxLength;
+ 
+                                 var nameList = [];
+                                 switch (itemRep.authType) {
+@@ -263,18 +275,18 @@ DccObject {
+                                     break;
+                                 }
+ 
+-                                var isDuplicate = nameList.includes(nameEditor.text) &&
+-                                                  nameEditor.text !== modelData;
++                                var isDuplicate = nameList.includes(newName) &&
++                                                  newName !== modelData;
+ 
+                                 if (!isValid && isOverLength) {
+                                     nameEditPanel.showAlert = true
+-                                    nameEditPanel.alertText = qsTr("Use letters, numbers and underscores only, and no more than 15 characters")
++                                    nameEditPanel.alertText = qsTr("Use letters, numbers and underscores only, and no more than 15 characters").replace("15", maxLength)
+                                 } else if (!isValid) {
+                                     nameEditPanel.showAlert = true
+                                     nameEditPanel.alertText = qsTr("Use letters, numbers and underscores only")
+                                 } else if (isOverLength) {
+                                     nameEditPanel.showAlert = true
+-                                    nameEditPanel.alertText = qsTr("No more than 15 characters")
++                                    nameEditPanel.alertText = tooLongText
+                                 } else if (isDuplicate) {
+                                     nameEditPanel.showAlert = true
+                                     nameEditPanel.alertText = qsTr("This name already exists")

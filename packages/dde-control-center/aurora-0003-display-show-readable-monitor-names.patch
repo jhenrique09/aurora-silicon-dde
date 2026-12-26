@@ -1,0 +1,286 @@
+From: aurora-silicon-dde <noreply@invalid>
+Date: Fri, 25 Dec 2026 18:09:00 -0300
+Subject: [PATCH] display: show a readable name for each monitor
+
+The display page shows the connector name of a monitor, such as "eDP-1"
+or "DP-1", everywhere: on the tabs, in the arrangement view, in the
+mode and main screen selectors, on the brightness sliders and in the
+identify overlay.
+
+Add a display name next to the connector name and use it for those
+texts:
+
+- "Built-in display" for the panel of the device, recognized by its
+  connector type (eDP, LVDS or DSI);
+- the model followed by the connector, such as "VG32VQ1B (DP-1)", for
+  other monitors, so that two monitors of the same model can still be
+  told apart;
+- the connector name when the model is not known.
+
+The connector name stays the identifier of a monitor. Everything that
+compares or stores monitors still uses it.
+---
+ src/plugin-display/operation/dccscreen.cpp    | 16 ++++++++++
+ src/plugin-display/operation/dccscreen.h      |  6 ++++
+ .../operation/private/monitor.cpp             | 29 +++++++++++++++++++
+ .../operation/private/monitor.h               |  6 ++++
+ src/plugin-display/qml/DisplayMain.qml        |  8 ++---
+ src/plugin-display/qml/ScreenItem.qml         |  2 +-
+ src/plugin-display/qml/ScreenTab.qml          |  2 +-
+ translations/dde-control-center_pt_BR.ts      |  7 +++++
+ 8 files changed, 70 insertions(+), 6 deletions(-)
+
+diff --git a/src/plugin-display/operation/dccscreen.cpp b/src/plugin-display/operation/dccscreen.cpp
+index 6da9a67..e0a96c4 100644
+--- a/src/plugin-display/operation/dccscreen.cpp
++++ b/src/plugin-display/operation/dccscreen.cpp
+@@ -22,6 +22,7 @@ DccScreenItem *DccScreenItemPrivate::New(Monitor *monitor, DccScreen *screen)
+     DccScreenItem *item = new DccScreenItem(screen);
+     item->d_ptrDccScreenItem->m_monitor = monitor;
+     QObject::connect(monitor, &Monitor::brightnessChanged, item, &DccScreenItem::brightnessChanged);
++    QObject::connect(monitor, &Monitor::displayNameChanged, item, &DccScreenItem::displayNameChanged);
+     return item;
+ }
+ 
+@@ -62,6 +63,11 @@ QString DccScreenItem::name() const
+     return d_ptrDccScreenItem->m_monitor->name();
+ }
+ 
++QString DccScreenItem::displayName() const
++{
++    return d_ptrDccScreenItem->m_monitor->displayName();
++}
++
+ DccScreenItem::DccScreenItem(QObject *parent)
+     : QObject(parent)
+     , d_ptrDccScreenItem(new DccScreenItemPrivate(this))
+@@ -106,6 +112,7 @@ void DccScreenPrivate::setMonitors(QList<Monitor *> monitors)
+         name << monitor->name();
+         q_ptr->connect(monitor, &Monitor::currentModeChanged, q_ptr, updateMaxScaleFun);
+         q_ptr->connect(monitor, &Monitor::enableChanged, q_ptr, updateMaxScaleFun);
++        q_ptr->connect(monitor, &Monitor::displayNameChanged, q_ptr, &DccScreen::displayNameChanged);
+         // A merged (clone) screen is represented by its primary monitor, but the
+         // primary can change, so listen to every member instead of only the
+         // current representative.
+@@ -342,6 +349,15 @@ QString DccScreen::name() const
+     return d_ptrDccScreen->m_name;
+ }
+ 
++QString DccScreen::displayName() const
++{
++    QStringList names;
++    for (const Monitor *monitor : d_ptrDccScreen->m_monitors) {
++        names << monitor->displayName();
++    }
++    return names.join(" = ");
++}
++
+ bool DccScreen::enable() const
+ {
+     return d_ptrDccScreen->monitor()->enable();
+diff --git a/src/plugin-display/operation/dccscreen.h b/src/plugin-display/operation/dccscreen.h
+index ec823f9..bc7bf3f 100644
+--- a/src/plugin-display/operation/dccscreen.h
++++ b/src/plugin-display/operation/dccscreen.h
+@@ -18,15 +18,18 @@ class DccScreenItem : public QObject
+     Q_OBJECT
+     Q_PROPERTY(double brightness READ brightness WRITE setBrightness NOTIFY brightnessChanged FINAL)
+     Q_PROPERTY(QString name READ name NOTIFY nameChanged FINAL)
++    Q_PROPERTY(QString displayName READ displayName NOTIFY displayNameChanged FINAL)
+ public:
+     Q_INVOKABLE bool canBrightness() const;
+     double brightness() const;
+     void setBrightness(const double brightness);
+     QString name() const;
++    QString displayName() const;
+ 
+ Q_SIGNALS:
+     void brightnessChanged();
+     void nameChanged();
++    void displayNameChanged();
+ 
+ protected:
+     explicit DccScreenItem(QObject *parent = nullptr);
+@@ -42,6 +45,7 @@ class DccScreen : public QObject
+ {
+     Q_OBJECT
+     Q_PROPERTY(QString name READ name NOTIFY nameChanged FINAL)
++    Q_PROPERTY(QString displayName READ displayName NOTIFY displayNameChanged FINAL)
+     Q_PROPERTY(bool enable READ enable NOTIFY enableChanged FINAL)
+     Q_PROPERTY(int x READ x NOTIFY xChanged FINAL)
+     Q_PROPERTY(int y READ y NOTIFY yChanged FINAL)
+@@ -65,6 +69,7 @@ class DccScreen : public QObject
+ 
+ public:
+     QString name() const;
++    QString displayName() const;
+     bool enable() const;
+     int x() const;
+     int y() const;
+@@ -93,6 +98,7 @@ public:
+ 
+ Q_SIGNALS:
+     void nameChanged();
++    void displayNameChanged();
+     void enableChanged();
+     void xChanged();
+     void yChanged();
+diff --git a/src/plugin-display/operation/private/monitor.cpp b/src/plugin-display/operation/private/monitor.cpp
+index 5c6758a..3b439a2 100644
+--- a/src/plugin-display/operation/private/monitor.cpp
++++ b/src/plugin-display/operation/private/monitor.cpp
+@@ -111,7 +111,35 @@ void Monitor::setBrightness(const double brightness)
+ 
+ void Monitor::setName(const QString &name)
+ {
++    if (m_name == name)
++        return;
+     m_name = name;
++    Q_EMIT displayNameChanged();
++}
++
++bool Monitor::isBuiltin() const
++{
++    // Connector types that are only used for the panel of the device.
++    static const QStringList prefixes{ QStringLiteral("eDP"), QStringLiteral("LVDS"), QStringLiteral("DSI") };
++    for (const QString &prefix : prefixes) {
++        if (m_name.startsWith(prefix, Qt::CaseInsensitive))
++            return true;
++    }
++    return false;
++}
++
++QString Monitor::displayName() const
++{
++    if (isBuiltin())
++        return tr("Built-in display");
++    if (m_model.isEmpty() || m_model == m_name)
++        return m_name;
++    // The model may already name the connector, as in "VG32VQ1B DP-1". Only a
++    // whole word counts: "XDP-10" does not name the connector "DP-1".
++    if (m_model.split(QLatin1Char(' '), Qt::SkipEmptyParts).contains(m_name))
++        return m_model;
++    // Two monitors of the same model are told apart by their connector.
++    return QStringLiteral("%1 (%2)").arg(m_model, m_name);
+ }
+ 
+ void Monitor::setManufacturer(const QString &manufacturer)
+@@ -121,7 +149,10 @@ void Monitor::setManufacturer(const QString &manufacturer)
+ 
+ void Monitor::setModel(const QString &model)
+ {
++    if (m_model == model)
++        return;
+     m_model = model;
++    Q_EMIT displayNameChanged();
+ }
+ 
+ void Monitor::setCanBrightness(bool canBrightness)
+diff --git a/src/plugin-display/operation/private/monitor.h b/src/plugin-display/operation/private/monitor.h
+index 227b446..6dab9d4 100644
+--- a/src/plugin-display/operation/private/monitor.h
++++ b/src/plugin-display/operation/private/monitor.h
+@@ -64,6 +64,11 @@ public:
+         Q_ASSERT(!m_model.isEmpty());
+         return m_model;
+     }
++    // Whether this is the panel of the device itself, going by its connector.
++    bool isBuiltin() const;
++    // The name to show to the user. name() is the connector name: it stays
++    // the identifier of the monitor and is not meant to be read by people.
++    QString displayName() const;
+     inline bool canBrightness() const { return m_canBrightness; }
+     inline const QString path() const { return m_path; }
+     inline const Resolution currentMode() const { return m_currentMode; }
+@@ -77,6 +82,7 @@ public:
+     inline QString wallpaper() const { return m_wallpaper; }
+ 
+ Q_SIGNALS:
++    void displayNameChanged();
+     void geometryChanged() const;
+     void xChanged(const int x) const;
+     void yChanged(const int y) const;
+diff --git a/src/plugin-display/qml/DisplayMain.qml b/src/plugin-display/qml/DisplayMain.qml
+index 57d9a3a..3b2f34a 100644
+--- a/src/plugin-display/qml/DisplayMain.qml
++++ b/src/plugin-display/qml/DisplayMain.qml
+@@ -394,7 +394,7 @@ DccObject {
+                             }
+                             onLoaded: {
+                                 item.screen = getQtScreen(modelData)
+-                                item.name = modelData.name
++                                item.name = modelData.displayName
+                                 item.show()
+                             }
+                         }
+@@ -436,7 +436,7 @@ DccObject {
+                                      })
+                     for (let screen of screens) {
+                         modeModel.append({
+-                                             "text": qsTr("Only on %1").arg(screen.name),
++                                             "text": qsTr("Only on %1").arg(screen.displayName),
+                                              "value": screen.name
+                                          })
+                     }
+@@ -474,7 +474,7 @@ DccObject {
+                 Accessible.id: "DisplayMain_ComboBox"
+                 flat: true
+                 enabled: !(root.isExtendMode && dccData.isConcatScreenMode)
+-                textRole: "name"
++                textRole: "displayName"
+                 model: dccData.virtualScreens
+                 function indexOfScreen(primary) {
+                     for (var i = 0; i < model.length; i++) {
+@@ -683,7 +683,7 @@ DccObject {
+                 name: "brightness" + index
+                 parentName: "display/brightnessGroup"
+                 weight: 200 + index * 5
+-                displayName: screen.screenItems[index].name
++                displayName: screen.screenItems[index].displayName
+                 pageType: DccObject.Editor
+                 page: BrightnessComponent {
+                     screenItem: screen.screenItems[index]
+diff --git a/src/plugin-display/qml/ScreenItem.qml b/src/plugin-display/qml/ScreenItem.qml
+index da617eb..d58089a 100644
+--- a/src/plugin-display/qml/ScreenItem.qml
++++ b/src/plugin-display/qml/ScreenItem.qml
+@@ -84,7 +84,7 @@ Item {
+         width: root.width - offset
+         height: root.height - offset
+         padding: root.radius + 5
+-        text: screen.name
++        text: screen.displayName
+         elide: Text.ElideMiddle
+         color: "white"
+         layer.enabled: true
+diff --git a/src/plugin-display/qml/ScreenTab.qml b/src/plugin-display/qml/ScreenTab.qml
+index c9c1e28..dea70ab 100644
+--- a/src/plugin-display/qml/ScreenTab.qml
++++ b/src/plugin-display/qml/ScreenTab.qml
+@@ -27,7 +27,7 @@ Item {
+                 Label {
+                     id: nameLabel
+                     anchors.centerIn: parent
+-                    text: model.modelData.name
++                    text: model.modelData.displayName
+                     color: hovered ? this.palette.link : (isSelect ? this.palette.highlight : this.palette.text)
+                 }
+                 MouseArea {
+diff --git a/translations/dde-control-center_pt_BR.ts b/translations/dde-control-center_pt_BR.ts
+index 9f3413e..151b8fc 100644
+--- a/translations/dde-control-center_pt_BR.ts
++++ b/translations/dde-control-center_pt_BR.ts
+@@ -4293,6 +4293,13 @@ Sign in to %1 ID to get personalized features and services of Browser, App Store
+         <translation>Taiwan</translation>
+     </message>
+ </context>
++<context>
++    <name>dccV25::Monitor</name>
++    <message>
++        <source>Built-in display</source>
++        <translation>Tela interna</translation>
++    </message>
++</context>
+ <context>
+     <name>dccV25::AccountsController</name>
+     <message>

@@ -1,0 +1,66 @@
+From: aurora-silicon-dde <noreply@invalid>
+Date: Fri, 25 Dec 2026 22:30:00 -0300
+Subject: [PATCH] authentication: show the fingerprint page in the Treeland
+ session
+
+The "Biometric Authentication" page of the accounts module is hidden
+whenever the Control Center runs in a Treeland session.  That comes from
+commit 39907278c ("chore: hide some module on treeland"), which hid it
+together with the "Quick login" switch and gives no reason.  The likely
+one is that the Treeland greeter and lock screen do not take biometrics.
+
+Fingerprints are useful in a Treeland session all the same: once
+enrolled, they are accepted wherever PAM asks for them, for example by
+sudo and by polkit dialogs.  With a service answering as
+org.deepin.dde.Authenticate1 on top of fprintd (dde-fprintd-bridge), the
+page is the only thing missing to enroll them from the desktop.
+
+Show the page in Treeland when a fingerprint reader is available, and
+only the fingerprint group in it: face and iris stay hidden there, as
+they were, since nothing in a Treeland session can use them.  Outside
+of Treeland nothing changes.
+---
+ src/plugin-authentication/qml/Authentication.qml     | 6 +++++-
+ src/plugin-authentication/qml/AuthenticationMain.qml | 5 +++--
+ 2 files changed, 8 insertions(+), 3 deletions(-)
+
+diff --git a/src/plugin-authentication/qml/Authentication.qml b/src/plugin-authentication/qml/Authentication.qml
+index 8c98841..e2d5c5d 100644
+--- a/src/plugin-authentication/qml/Authentication.qml
++++ b/src/plugin-authentication/qml/Authentication.qml
+@@ -13,7 +13,11 @@ DccObject {
+     parentName: "accountsloginMethod"
+     displayName: qsTr("Biometric Authentication")
+     weight: 30
+-    visible: (hasFingerprint || hasChara) && !DccApp.isTreeland()
++    // The page used to be hidden in the Treeland session altogether.
++    // Fingerprints enrolled here work there through PAM (sudo, polkit
++    // dialogs), so show the page when there is a fingerprint reader.  Face
++    // and iris stay hidden in Treeland, see AuthenticationMain.qml.
++    visible: DccApp.isTreeland() ? hasFingerprint : (hasFingerprint || hasChara)
+ 
+ 
+     DccDBusInterface {
+diff --git a/src/plugin-authentication/qml/AuthenticationMain.qml b/src/plugin-authentication/qml/AuthenticationMain.qml
+index f7ea424..1a172a9 100644
+--- a/src/plugin-authentication/qml/AuthenticationMain.qml
++++ b/src/plugin-authentication/qml/AuthenticationMain.qml
+@@ -31,7 +31,8 @@ DccObject {
+                 authDescription: qsTr("Up to 5 facial data can be entered"),
+                 authIcon: "user_biometric_face",
+                 authType: CharaMangerModel.Type_Face,
+-                available: dccData.model.faceDriverVaild,
++                // Not offered in the Treeland session, like before.
++                available: dccData.model.faceDriverVaild && !DccApp.isTreeland(),
+                 max: 5
+             },
+             {
+@@ -49,7 +50,7 @@ DccObject {
+                 authDescription: qsTr("Identity recognition through iris scanning"),
+                 authIcon: "user_biometric_iris",
+                 authType: CharaMangerModel.Type_Iris,
+-                available: dccData.model.irisDriverVaild,
++                available: dccData.model.irisDriverVaild && !DccApp.isTreeland(),
+                 max: 5
+             }
+         ]

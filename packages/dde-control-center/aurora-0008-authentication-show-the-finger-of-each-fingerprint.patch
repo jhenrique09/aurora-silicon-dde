@@ -1,0 +1,224 @@
+From: aurora-silicon-dde <noreply@invalid>
+Date: Sat, 26 Dec 2026 12:30:00 -0300
+Subject: [PATCH] authentication: show the finger of each fingerprint
+
+The list of fingerprints only has names such as "Fingerprint1", which do
+not say which finger to use, or which one to delete.
+
+Show the finger in parentheses after the name.  It comes from a method
+that is not part of the deepin-authenticate API and that
+dde-fprintd-bridge 0.3.0 implements:
+
+  ListEnrolledFingers(s username) -> a{ss} names by finger
+
+Without it the list stays as it was.  The finger is not part of the name:
+renaming only deals with the name, and hides the finger meanwhile.
+---
+ .../operation/charamangerdbusproxy.cpp            |  9 +++++++++
+ .../operation/charamangerdbusproxy.h              |  5 ++++-
+ .../operation/charamangermodel.cpp                |  8 ++++++++
+ .../operation/charamangermodel.h                  |  9 +++++++++
+ .../operation/charamangerworker.cpp               | 22 +++++++++++++++++++++
+ .../operation/charamangerworker.h                 |  1 +
+ .../qml/AuthenticationMain.qml                    | 17 ++++++++++++++++
+ 7 files changed, 70 insertions(+), 1 deletion(-)
+
+diff --git a/src/plugin-authentication/operation/charamangerdbusproxy.cpp b/src/plugin-authentication/operation/charamangerdbusproxy.cpp
+index 6d62d21..0813903 100644
+--- a/src/plugin-authentication/operation/charamangerdbusproxy.cpp
++++ b/src/plugin-authentication/operation/charamangerdbusproxy.cpp
+@@ -32,6 +32,8 @@ CharaMangerDBusProxy::CharaMangerDBusProxy(QObject *parent)
+     , m_fingerprintInter(new QDBusInterface(CharaMangerService, FingerprintPath, FingerprintInterface, QDBusConnection::systemBus(), this))
+     , m_SMInter(new QDBusInterface(SessionManagerService, SessionManagerPath, SessionManagerInterface, QDBusConnection::sessionBus(), this))
+ {
++    qDBusRegisterMetaType<QMap<QString, QString>>();
++
+     QDBusConnection::systemBus().connect(CharaMangerService, CharaMangerPath, PropertiesInterface, PropertiesChanged, this, SLOT(onPropertiesChanged(QDBusMessage)));
+     QDBusConnection::systemBus().connect(CharaMangerService, FingerprintPath, PropertiesInterface, PropertiesChanged, this, SLOT(onPropertiesChanged(QDBusMessage)));
+     QDBusConnection::sessionBus().connect(SessionManagerService, SessionManagerPath, PropertiesInterface, PropertiesChanged, this, SLOT(onPropertiesChanged(QDBusMessage)));
+@@ -127,6 +129,13 @@ QDBusPendingReply<QStringList> CharaMangerDBusProxy::ListFreeFingers(const QStri
+     return m_fingerprintInter->asyncCallWithArgumentList(QStringLiteral("ListFreeFingers"), argumentList);
+ }
+ 
++QDBusPendingReply<QMap<QString, QString>> CharaMangerDBusProxy::ListEnrolledFingers(const QString &username)
++{
++    QList<QVariant> argumentList;
++    argumentList << QVariant::fromValue(username);
++    return m_fingerprintInter->asyncCallWithArgumentList(QStringLiteral("ListEnrolledFingers"), argumentList);
++}
++
+ QStringList CharaMangerDBusProxy::ListFingers(const QString &username)
+ {
+     QList<QVariant> argumentList;
+diff --git a/src/plugin-authentication/operation/charamangerdbusproxy.h b/src/plugin-authentication/operation/charamangerdbusproxy.h
+index 764c303..9087f19 100644
+--- a/src/plugin-authentication/operation/charamangerdbusproxy.h
++++ b/src/plugin-authentication/operation/charamangerdbusproxy.h
+@@ -9,6 +9,7 @@
+ #include <QDBusObjectPath>
+ #include <QDBusUnixFileDescriptor>
+ #include <QDBusPendingReply>
++#include <QMap>
+ 
+ class QDBusInterface;
+ class QDBusMessage;
+@@ -35,9 +36,11 @@ public:
+     QDBusPendingReply<> Claim(const QString &username, bool claimed);
+     QDBusPendingReply<> Enroll(const QString &finger);
+     // Not in the API of deepin-authenticate: a service on top of fprintd can
+-    // offer these two to let the user say which finger is being enrolled.
++    // offer these to let the user say which finger is being enrolled, and to
++    // tell which finger each fingerprint belongs to.
+     QDBusPendingReply<> EnrollFinger(const QString &finger, const QString &name);
+     QDBusPendingReply<QStringList> ListFreeFingers(const QString &username);
++    QDBusPendingReply<QMap<QString, QString>> ListEnrolledFingers(const QString &username);
+     QStringList ListFingers(const QString &username);
+     void StopEnroll();
+     QDBusPendingReply<> DeleteFinger(const QString &username, const QString &finger);
+diff --git a/src/plugin-authentication/operation/charamangermodel.cpp b/src/plugin-authentication/operation/charamangermodel.cpp
+index b9d0e40..f895bd3 100644
+--- a/src/plugin-authentication/operation/charamangermodel.cpp
++++ b/src/plugin-authentication/operation/charamangermodel.cpp
+@@ -244,6 +244,14 @@ void CharaMangerModel::setThumbsList(const QStringList &thumbs)
+     }
+ }
+ 
++void CharaMangerModel::setThumbFingers(const QVariantMap &fingers)
++{
++    if (fingers != m_thumbFingers) {
++        m_thumbFingers = fingers;
++        Q_EMIT thumbFingersChanged();
++    }
++}
++
+ void CharaMangerModel::setFreeFingers(FingerChoice choice, const QStringList &fingers)
+ {
+     if (choice != m_fingerChoice || fingers != m_freeFingers) {
+diff --git a/src/plugin-authentication/operation/charamangermodel.h b/src/plugin-authentication/operation/charamangermodel.h
+index 32ff972..354c4a2 100644
+--- a/src/plugin-authentication/operation/charamangermodel.h
++++ b/src/plugin-authentication/operation/charamangermodel.h
+@@ -5,6 +5,7 @@
+ #ifndef CHARAMANGERMODEL_H
+ #define CHARAMANGERMODEL_H
+ #include <QObject>
++#include <QVariantMap>
+ 
+ #define FACE_CHARA 4
+ #define IRIS_CHARA 64
+@@ -20,6 +21,7 @@ class CharaMangerModel : public QObject
+     Q_PROPERTY(bool charaVaild READ charaVaild WRITE setCharaVaild NOTIFY charaVaildChanged)
+ 
+     Q_PROPERTY(QStringList thumbsList READ thumbsList WRITE setThumbsList NOTIFY thumbsListChanged)
++    Q_PROPERTY(QVariantMap thumbFingers READ thumbFingers NOTIFY thumbFingersChanged)
+     Q_PROPERTY(FingerChoice fingerChoice READ fingerChoice NOTIFY freeFingersChanged)
+     Q_PROPERTY(QStringList freeFingers READ freeFingers NOTIFY freeFingersChanged)
+     Q_PROPERTY(QStringList irisList READ irisList WRITE setIrisList NOTIFY irisListChanged)
+@@ -185,6 +187,11 @@ public:
+     inline QStringList thumbsList() const { return  m_thumbsList; }
+     void setThumbsList(const QStringList &thumbs);
+ 
++    // Name in thumbsList -> finger, by its fprintd name; empty if the service
++    // does not tell
++    inline QVariantMap thumbFingers() const { return m_thumbFingers; }
++    void setThumbFingers(const QVariantMap &fingers);
++
+     inline FingerChoice fingerChoice() const { return m_fingerChoice; }
+     // Fingers nothing is enrolled for, by their fprintd names ("left-thumb")
+     inline QStringList freeFingers() const { return m_freeFingers; }
+@@ -233,6 +240,7 @@ Q_SIGNALS:
+     // FInger
+     void vaildFingerChanged(const bool isVaild);
+     void thumbsListChanged(const QStringList &thumbs);
++    void thumbFingersChanged();
+     void freeFingersChanged();
+ 
+     void enrollFailed(QString title, QString msg);
+@@ -270,6 +278,7 @@ private:
+     bool m_isFingerVaild{false};
+     int m_progress;
+     QStringList m_thumbsList;
++    QVariantMap m_thumbFingers;
+     FingerChoice m_fingerChoice{ FingerChoice_Unknown };
+     QStringList m_freeFingers;
+     QList<QString> m_predefineThumbsNames;
+diff --git a/src/plugin-authentication/operation/charamangerworker.cpp b/src/plugin-authentication/operation/charamangerworker.cpp
+index 74a8685..e76e4c8 100644
+--- a/src/plugin-authentication/operation/charamangerworker.cpp
++++ b/src/plugin-authentication/operation/charamangerworker.cpp
+@@ -362,6 +362,8 @@ void CharaMangerWorker::tryEnroll(const QString &name, const QString &thumb, con
+ 
+ void CharaMangerWorker::refreshFingerEnrollList(const QString &id)
+ {
++    refreshThumbFingers(id);
++
+     QStringList call = m_charaMangerInter->ListFingers(id);
+     if (call.isEmpty()) {
+         qDebug() << "m_charaMangerInter->ListFingers call Error";
+@@ -374,6 +376,26 @@ void CharaMangerWorker::refreshFingerEnrollList(const QString &id)
+ 
+ }
+ 
++void CharaMangerWorker::refreshThumbFingers(const QString &userName)
++{
++    auto call = m_charaMangerInter->ListEnrolledFingers(userName);
++    QDBusPendingCallWatcher *watcher = new QDBusPendingCallWatcher(call, this);
++    connect(watcher, &QDBusPendingCallWatcher::finished, this, [this, call, watcher] {
++        QVariantMap fingers;
++        if (call.isError()) {
++            // UnknownMethod from services that do not have it: the list just
++            // does not mention the fingers then.
++            qDebug() << "Cannot tell the finger of each fingerprint: " << call.error();
++        } else {
++            const auto names = call.value();
++            for (auto it = names.cbegin(); it != names.cend(); ++it)
++                fingers.insert(it.value(), it.key());
++        }
++        m_model->setThumbFingers(fingers);
++        watcher->deleteLater();
++    });
++}
++
+ void CharaMangerWorker::refreshFreeFingers(const QString &userName)
+ {
+     auto call = m_charaMangerInter->ListFreeFingers(userName);
+diff --git a/src/plugin-authentication/operation/charamangerworker.h b/src/plugin-authentication/operation/charamangerworker.h
+index be227f1..fadaed0 100644
+--- a/src/plugin-authentication/operation/charamangerworker.h
++++ b/src/plugin-authentication/operation/charamangerworker.h
+@@ -80,6 +80,7 @@ public Q_SLOTS:
+     // the choice to the service
+     void tryEnroll(const QString &name, const QString &thumb, const QString &finger = QString());
+     void refreshFreeFingers(const QString &userName);
++    void refreshThumbFingers(const QString &userName);
+     void refreshFingerEnrollList(const QString &id);
+     void stopFingerEnroll(const QString& userName);
+     void releaseFingerClaim(const QString& userName);
+diff --git a/src/plugin-authentication/qml/AuthenticationMain.qml b/src/plugin-authentication/qml/AuthenticationMain.qml
+index 1a172a9..23fb4a2 100644
+--- a/src/plugin-authentication/qml/AuthenticationMain.qml
++++ b/src/plugin-authentication/qml/AuthenticationMain.qml
+@@ -166,6 +166,23 @@ DccObject {
+                             readOnly: true
+                             clearButton.active: false
+ 
++                            // The finger, next to the name but not part of
++                            // it: gone while the name is being edited.
++                            Label {
++                                readonly property string finger: itemRep.authType === CharaMangerModel.Type_Finger
++                                                                 ? (dccData.model.thumbFingers[modelData] ?? "") : ""
++                                Accessible.id: "AuthenticationMain_FingerLabel"
++                                visible: nameEditor.readOnly && finger !== ""
++                                x: nameEditor.leftPadding + nameEditor.contentWidth + 6
++                                width: Math.max(0, nameEditor.width - x)
++                                height: nameEditor.height
++                                verticalAlignment: Text.AlignVCenter
++                                elide: Text.ElideRight
++                                opacity: 0.7
++                                font: nameEditor.font
++                                text: "(%1)".arg(dccData.fingerprintController.fingerName(finger))
++                            }
++
+                             background: D.EditPanel {
+                                 id: nameEditPanel
+                                 control: nameEditor

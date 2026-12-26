@@ -1,0 +1,62 @@
+From: aurora-silicon-dde <noreply@invalid>
+Date: Sat, 26 Dec 2026 09:00:00 -0300
+Subject: [PATCH] authentication: keep enrolling a fingerprint after a late
+ focus change
+
+The fingerprint dialog cancels the enrollment when it stops being the
+active window while the scan page is shown.  It also hides itself when
+"Next" is clicked and shows itself again, on the scan page, once the
+enrollment has started.
+
+Hiding the dialog makes the compositor move the focus.  When the focus
+goes to the Control Center window the dialog still counts as active,
+being transient for it.  When it goes to a window of another
+application the dialog becomes inactive, and that notification can be
+delivered after the scan page is already current, because the
+enrollment starts within a few milliseconds.  It is then taken for the
+user leaving the dialog: the enrollment is cancelled as soon as it
+starts and the dialog shows "Scan Suspended".  Seen in a Treeland
+session with a terminal as the previously focused window; closing the
+terminal made the enrollment work again.
+
+Cancel on deactivation only after the dialog has been active on the
+scan page, so that a focus change that predates the scan page is
+ignored.  Leaving the dialog while it scans still cancels.
+---
+ src/plugin-authentication/qml/AddFingerDialog.qml | 15 ++++++++++++++-
+ 1 file changed, 14 insertions(+), 1 deletion(-)
+
+diff --git a/src/plugin-authentication/qml/AddFingerDialog.qml b/src/plugin-authentication/qml/AddFingerDialog.qml
+index c938a4b..d8014d9 100644
+--- a/src/plugin-authentication/qml/AddFingerDialog.qml
++++ b/src/plugin-authentication/qml/AddFingerDialog.qml
+@@ -26,8 +26,20 @@ D.DialogWindow {
+         }
+     }
+ 
++    // True once the dialog has had the focus on the scan page.  "Next" hides
++    // the dialog and the scan page shows it again; the focus change caused by
++    // hiding it may only be delivered after the scan page is current, and it
++    // must not be taken for the user leaving the dialog.
++    property bool focusedWhileScanning: false
++
+     onActiveChanged: function() {
+-        if (listview.currentIndex == 1 && !active) {
++        if (listview.currentIndex != 1) {
++            return
++        }
++        if (active) {
++            focusedWhileScanning = true
++        } else if (focusedWhileScanning) {
++            focusedWhileScanning = false
+             dccData.fingerprintController.stopEnroll()
+         }
+     }
+@@ -124,6 +136,7 @@ D.DialogWindow {
+                     text: qsTr("Next")
+                     enabled: agreeCheckbox.checked
+                     onClicked: {
++                        dialog.focusedWhileScanning = false
+                         dccData.fingerprintController.startEnroll();
+                         dialog.hide()
+                     }

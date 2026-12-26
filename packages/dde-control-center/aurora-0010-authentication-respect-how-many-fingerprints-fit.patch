@@ -1,0 +1,282 @@
+From: aurora-silicon-dde <noreply@invalid>
+Date: Sat, 26 Dec 2026 15:00:00 -0300
+Subject: [PATCH] authentication: respect how many fingerprints fit
+
+The list always offers ten fingerprints, one per finger, but some readers
+hold fewer: Touch ID takes three.  The next one was offered, went through
+authorization and ended in a generic "Scan failed".
+
+- Ask the service how many fit, with a method that is not part of the
+  deepin-authenticate API and that dde-fprintd-bridge 0.4.0 implements:
+
+    GetMaxFingers() -> i count
+
+  Without it the limit stays ten.
+- Show the count, and a hint instead of the button when the limit is
+  reached.
+- Explain FC_DataFull.  It can still happen below the limit, because the
+  fingerprints of other accounts take room too.
+---
+ .../operation/charamangerdbusproxy.cpp             |  5 +++
+ .../operation/charamangerdbusproxy.h               |  3 +-
+ .../operation/charamangermodel.cpp                 | 12 ++++++
+ .../operation/charamangermodel.h                   |  9 +++++
+ .../operation/charamangerworker.cpp                | 13 ++++++
+ .../operation/charamangerworker.h                  |  1 +
+ .../qml/AuthenticationMain.qml                     | 47 +++++++++++++++++++++-
+ translations/dde-control-center_pt_BR.ts           | 16 ++++++++
+ 8 files changed, 104 insertions(+), 2 deletions(-)
+
+diff --git a/src/plugin-authentication/operation/charamangerdbusproxy.cpp b/src/plugin-authentication/operation/charamangerdbusproxy.cpp
+index 0813903..4ba1fbd 100644
+--- a/src/plugin-authentication/operation/charamangerdbusproxy.cpp
++++ b/src/plugin-authentication/operation/charamangerdbusproxy.cpp
+@@ -136,6 +136,11 @@ QDBusPendingReply<QMap<QString, QString>> CharaMangerDBusProxy::ListEnrolledFing
+     return m_fingerprintInter->asyncCallWithArgumentList(QStringLiteral("ListEnrolledFingers"), argumentList);
+ }
+ 
++QDBusPendingReply<int> CharaMangerDBusProxy::GetMaxFingers()
++{
++    return m_fingerprintInter->asyncCallWithArgumentList(QStringLiteral("GetMaxFingers"), {});
++}
++
+ QStringList CharaMangerDBusProxy::ListFingers(const QString &username)
+ {
+     QList<QVariant> argumentList;
+diff --git a/src/plugin-authentication/operation/charamangerdbusproxy.h b/src/plugin-authentication/operation/charamangerdbusproxy.h
+index 9087f19..ac4d6fb 100644
+--- a/src/plugin-authentication/operation/charamangerdbusproxy.h
++++ b/src/plugin-authentication/operation/charamangerdbusproxy.h
+@@ -37,10 +37,11 @@ public:
+     QDBusPendingReply<> Enroll(const QString &finger);
+     // Not in the API of deepin-authenticate: a service on top of fprintd can
+     // offer these to let the user say which finger is being enrolled, and to
+-    // tell which finger each fingerprint belongs to.
++    // tell which finger each fingerprint belongs to and how many fit.
+     QDBusPendingReply<> EnrollFinger(const QString &finger, const QString &name);
+     QDBusPendingReply<QStringList> ListFreeFingers(const QString &username);
+     QDBusPendingReply<QMap<QString, QString>> ListEnrolledFingers(const QString &username);
++    QDBusPendingReply<int> GetMaxFingers();
+     QStringList ListFingers(const QString &username);
+     void StopEnroll();
+     QDBusPendingReply<> DeleteFinger(const QString &username, const QString &finger);
+diff --git a/src/plugin-authentication/operation/charamangermodel.cpp b/src/plugin-authentication/operation/charamangermodel.cpp
+index f895bd3..59e19e2 100644
+--- a/src/plugin-authentication/operation/charamangermodel.cpp
++++ b/src/plugin-authentication/operation/charamangermodel.cpp
+@@ -143,6 +143,10 @@ void CharaMangerModel::onFingerEnrollStatusChanged(int code, const QString& msg)
+                 title = tr("The fingerprint already exists");
+                 msg = tr("Please scan other fingers");
+                 break;
++            case FC_DataFull:
++                title = tr("No room for another fingerprint");
++                msg = tr("Delete a fingerprint and try again. Those of other accounts take room too.");
++                break;
+             case FC_UnkownError:
+                 title = tr("Unknown error");
+                 msg = tr("Scan suspended");
+@@ -252,6 +256,14 @@ void CharaMangerModel::setThumbFingers(const QVariantMap &fingers)
+     }
+ }
+ 
++void CharaMangerModel::setMaxFingers(int count)
++{
++    if (count != m_maxFingers) {
++        m_maxFingers = count;
++        Q_EMIT maxFingersChanged();
++    }
++}
++
+ void CharaMangerModel::setFreeFingers(FingerChoice choice, const QStringList &fingers)
+ {
+     if (choice != m_fingerChoice || fingers != m_freeFingers) {
+diff --git a/src/plugin-authentication/operation/charamangermodel.h b/src/plugin-authentication/operation/charamangermodel.h
+index 354c4a2..1c41e69 100644
+--- a/src/plugin-authentication/operation/charamangermodel.h
++++ b/src/plugin-authentication/operation/charamangermodel.h
+@@ -22,6 +22,7 @@ class CharaMangerModel : public QObject
+ 
+     Q_PROPERTY(QStringList thumbsList READ thumbsList WRITE setThumbsList NOTIFY thumbsListChanged)
+     Q_PROPERTY(QVariantMap thumbFingers READ thumbFingers NOTIFY thumbFingersChanged)
++    Q_PROPERTY(int maxFingers READ maxFingers NOTIFY maxFingersChanged)
+     Q_PROPERTY(FingerChoice fingerChoice READ fingerChoice NOTIFY freeFingersChanged)
+     Q_PROPERTY(QStringList freeFingers READ freeFingers NOTIFY freeFingersChanged)
+     Q_PROPERTY(QStringList irisList READ irisList WRITE setIrisList NOTIFY irisListChanged)
+@@ -192,6 +193,12 @@ public:
+     inline QVariantMap thumbFingers() const { return m_thumbFingers; }
+     void setThumbFingers(const QVariantMap &fingers);
+ 
++    // How many fingerprints fit in the reader; one per finger if the service
++    // does not tell
++    static constexpr int DefaultMaxFingers = 10;
++    inline int maxFingers() const { return m_maxFingers; }
++    void setMaxFingers(int count);
++
+     inline FingerChoice fingerChoice() const { return m_fingerChoice; }
+     // Fingers nothing is enrolled for, by their fprintd names ("left-thumb")
+     inline QStringList freeFingers() const { return m_freeFingers; }
+@@ -241,6 +248,7 @@ Q_SIGNALS:
+     void vaildFingerChanged(const bool isVaild);
+     void thumbsListChanged(const QStringList &thumbs);
+     void thumbFingersChanged();
++    void maxFingersChanged();
+     void freeFingersChanged();
+ 
+     void enrollFailed(QString title, QString msg);
+@@ -279,6 +287,7 @@ private:
+     int m_progress;
+     QStringList m_thumbsList;
+     QVariantMap m_thumbFingers;
++    int m_maxFingers{ DefaultMaxFingers };
+     FingerChoice m_fingerChoice{ FingerChoice_Unknown };
+     QStringList m_freeFingers;
+     QList<QString> m_predefineThumbsNames;
+diff --git a/src/plugin-authentication/operation/charamangerworker.cpp b/src/plugin-authentication/operation/charamangerworker.cpp
+index e76e4c8..1161e87 100644
+--- a/src/plugin-authentication/operation/charamangerworker.cpp
++++ b/src/plugin-authentication/operation/charamangerworker.cpp
+@@ -363,6 +363,7 @@ void CharaMangerWorker::tryEnroll(const QString &name, const QString &thumb, con
+ void CharaMangerWorker::refreshFingerEnrollList(const QString &id)
+ {
+     refreshThumbFingers(id);
++    refreshMaxFingers();
+ 
+     QStringList call = m_charaMangerInter->ListFingers(id);
+     if (call.isEmpty()) {
+@@ -396,6 +397,18 @@ void CharaMangerWorker::refreshThumbFingers(const QString &userName)
+     });
+ }
+ 
++void CharaMangerWorker::refreshMaxFingers()
++{
++    auto call = m_charaMangerInter->GetMaxFingers();
++    QDBusPendingCallWatcher *watcher = new QDBusPendingCallWatcher(call, this);
++    connect(watcher, &QDBusPendingCallWatcher::finished, this, [this, call, watcher] {
++        // UnknownMethod from services that do not have it
++        m_model->setMaxFingers(!call.isError() && call.value() > 0
++                                   ? call.value() : CharaMangerModel::DefaultMaxFingers);
++        watcher->deleteLater();
++    });
++}
++
+ void CharaMangerWorker::refreshFreeFingers(const QString &userName)
+ {
+     auto call = m_charaMangerInter->ListFreeFingers(userName);
+diff --git a/src/plugin-authentication/operation/charamangerworker.h b/src/plugin-authentication/operation/charamangerworker.h
+index fadaed0..b85c945 100644
+--- a/src/plugin-authentication/operation/charamangerworker.h
++++ b/src/plugin-authentication/operation/charamangerworker.h
+@@ -81,6 +81,7 @@ public Q_SLOTS:
+     void tryEnroll(const QString &name, const QString &thumb, const QString &finger = QString());
+     void refreshFreeFingers(const QString &userName);
+     void refreshThumbFingers(const QString &userName);
++    void refreshMaxFingers();
+     void refreshFingerEnrollList(const QString &id);
+     void stopFingerEnroll(const QString& userName);
+     void releaseFingerClaim(const QString& userName);
+diff --git a/src/plugin-authentication/qml/AuthenticationMain.qml b/src/plugin-authentication/qml/AuthenticationMain.qml
+index d901efa..830ba65 100644
+--- a/src/plugin-authentication/qml/AuthenticationMain.qml
++++ b/src/plugin-authentication/qml/AuthenticationMain.qml
+@@ -64,6 +64,11 @@ DccObject {
+             visible: modelData.available
+             page: DccGroupView {}
+ 
++            readonly property bool isFinger: modelData.authType === CharaMangerModel.Type_Finger
++            readonly property int count: rep.listDatas[index].length
++            // Some readers hold fewer fingerprints than there are fingers
++            readonly property int max: isFinger ? dccData.model.maxFingers : modelData.max
++
+             DccObject {
+                 accessibleId: "AuthenticationRepeaterHeaderView_" + index
+                 id: repeaterHeaderView
+@@ -373,7 +378,7 @@ DccObject {
+             DccObject {
+                 accessibleId: "AuthenticationItem_" + index
+                 name: root.objParentName + "FaceAuthentication"
+-                visible: repeaterHeaderView.listVisible && rep.listDatas[index].length < modelData.max
++                visible: repeaterHeaderView.listVisible && authenticationGroupView.count < authenticationGroupView.max
+                 parentName: authenticationGroupView.name
+                 pageType: DccObject.Item
+                 weight: 50
+@@ -416,6 +421,46 @@ DccObject {
+                             }
+                         }
+                     }
++                    Item {
++                        Layout.fillWidth: true
++                    }
++                    Label {
++                        Accessible.id: "AuthenticationMain_FingerCount"
++                        visible: authenticationGroupView.isFinger
++                        Layout.rightMargin: 10
++                        font: D.DTK.fontManager.t8
++                        opacity: 0.7
++                        text: qsTr("%1 of %2 fingerprints").arg(authenticationGroupView.count).arg(authenticationGroupView.max)
++                    }
++                }
++            }
++
++            // Takes the place of the button above once the reader is full
++            DccObject {
++                name: "FingerprintLimit"
++                visible: authenticationGroupView.isFinger && repeaterHeaderView.listVisible
++                         && authenticationGroupView.count >= authenticationGroupView.max
++                parentName: authenticationGroupView.name
++                pageType: DccObject.Item
++                weight: 51
++                page: RowLayout {
++                    Label {
++                        Accessible.id: "AuthenticationMain_FingerLimit"
++                        Layout.fillWidth: true
++                        Layout.minimumHeight: DS.Style.itemDelegate.height
++                        Layout.leftMargin: 10
++                        verticalAlignment: Text.AlignVCenter
++                        wrapMode: Text.WordWrap
++                        font: D.DTK.fontManager.t8
++                        opacity: 0.7
++                        text: qsTr("Limit reached. Delete a fingerprint to add another one.")
++                    }
++                    Label {
++                        Layout.rightMargin: 10
++                        font: D.DTK.fontManager.t8
++                        opacity: 0.7
++                        text: qsTr("%1 of %2 fingerprints").arg(authenticationGroupView.count).arg(authenticationGroupView.max)
++                    }
+                 }
+             }
+ 
+diff --git a/translations/dde-control-center_pt_BR.ts b/translations/dde-control-center_pt_BR.ts
+index bf46dfa..a4dee50 100644
+--- a/translations/dde-control-center_pt_BR.ts
++++ b/translations/dde-control-center_pt_BR.ts
+@@ -308,6 +308,14 @@ A UnionTech Software Technology Ltda. está comprometida em pesquisar e melhorar
+ </context>
+ <context>
+     <name>AuthenticationMain</name>
++    <message>
++        <source>%1 of %2 fingerprints</source>
++        <translation>%1 de %2 digitais</translation>
++    </message>
++    <message>
++        <source>Limit reached. Delete a fingerprint to add another one.</source>
++        <translation>Limite atingido. Apague uma digital para cadastrar outra.</translation>
++    </message>
+     <message>
+         <source>Biometric Authentication</source>
+         <translation>Biometria</translation>
+@@ -665,6 +673,14 @@ A UnionTech Software Technology Ltda. está comprometida em pesquisar e melhorar
+ </context>
+ <context>
+     <name>CharaMangerModel</name>
++    <message>
++        <source>No room for another fingerprint</source>
++        <translation>Não cabe mais nenhuma digital</translation>
++    </message>
++    <message>
++        <source>Delete a fingerprint and try again. Those of other accounts take room too.</source>
++        <translation>Apague uma digital e tente de novo. As de outras contas também ocupam espaço.</translation>
++    </message>
+     <message>
+         <source>Fingerprint1</source>
+         <translation>Impressão digital 1</translation>
