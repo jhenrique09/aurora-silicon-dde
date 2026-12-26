@@ -55,6 +55,7 @@ On the test machine, in the Treeland session:
 | Notch | Hidden by default; `aurora-control notch on` and `off` take effect in the running session |
 | Touch ID | Enrollment in the Control Center, `sudo`, polkit dialogs and the lock screen. The login screen asks for the password only |
 | Displays | Main screen selector, Identify and readable monitor names in the Control Center |
+| About page | The Control Center shows the name, edition, logo and site of Aurora, from `os-release`, and "Treeland (Wayland)" as the display server |
 | Screen recorder | Works, encoded in software. The video stutters a little; not looked into |
 | System monitor | Sensors page (temperatures, fan speeds, power) and CPU temperature. GPU usage is missing: the kernel driver does not report it for this GPU firmware |
 | Keyboard | Mission Control key opens the multitasking view; screenshot keys |
