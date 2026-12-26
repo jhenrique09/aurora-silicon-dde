@@ -6,7 +6,7 @@ and how to build them.
 
 ## Aurora Silicon DDE changes
 
-Packaged as `treeland 0.12.6-4.20261226git.aurora7`. Brightness of a panel that has a backlight and no gamma LUT, with a perceptual curve; corner radius of popups shown again; the Info key; lines around a software cursor; night light through the color matrix of the CRTC; fingerprint on the lock screen; a mode list that changes in a running session; a transient white point.
+Packaged as `treeland 0.12.6-4.20261226git.aurora9`. Brightness of a panel that has a backlight and no gamma LUT, with a perceptual curve; corner radius of popups shown again; the Info key; lines around a software cursor; night light through the color matrix of the CRTC; fingerprint on the lock screen; a mode list that changes in a running session; a transient white point.
 
 Build the `ddm` and `dde-wlroots` of this project first: the spec needs `ddm-devel(fingerprint-unlock)` and the `.aurora3` dde-wlroots, which is linked statically.
 
@@ -106,6 +106,17 @@ also ask for a fingerprint conversation that runs next to the password
 prompt; ddm unlocks the session on a PAM success of either, and tells
 the greeter with the UserActivateMessage it already handles. Treeland
 runs as the "dde" user and never talks to PAM or to fprintd for this.
+
+### Patch203: [`aurora-0102-lockscreen-show-own-texts-for-the-fingerprint-reader.patch`](aurora-0102-lockscreen-show-own-texts-for-the-fingerprint-reader.patch)
+
+**lockscreen: show own texts for the fingerprint reader**
+
+The lock screen showed the messages of the PAM conversation that DDM runs
+for the fingerprint reader. They change with every touch ("Place your
+finger on the reader", "Failed to match fingerprint", "Verification timed
+out"), so the hint under the password field kept flipping, they come in the
+locale of the daemon, and the prompt stayed on the screen in cases where
+the reader no longer answered.
 
 ### Patch301: [`aurora-0301-output-choose-the-mode-again-when-the-mode-list-changes.patch`](aurora-0301-output-choose-the-mode-again-when-the-mode-list-changes.patch)
 

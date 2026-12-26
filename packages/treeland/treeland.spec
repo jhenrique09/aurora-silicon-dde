@@ -5,7 +5,7 @@
 
 Name:           treeland
 Version:        0.12.6
-Release:        4.20261226git%{shortcommit}%{?dist}.aurora7
+Release:        4.20261226git%{shortcommit}%{?dist}.aurora9
 Summary:        Wayland compositor for the Deepin desktop environment
 License:        (Apache-2.0 OR LGPL-3.0-only OR GPL-2.0-only OR GPL-3.0-only) AND MIT AND CC0-1.0
 URL:            https://github.com/Fedora-Remix-DDE/treeland-enhanced
@@ -37,6 +37,9 @@ Patch201:       https://raw.githubusercontent.com/jhenrique09/aurora-silicon-dde
 # at run time the greeter only uses them with a ddm that advertises them, so
 # with an unpatched ddm the lock screen keeps asking for the password only.
 Patch202:       https://raw.githubusercontent.com/jhenrique09/aurora-silicon-dde/refs/heads/main/packages/treeland/aurora-0101-lockscreen-ask-ddm-for-a-fingerprint-conversation.patch
+# aurora-silicon-dde: the lock screen shows texts of its own for the
+# fingerprint reader instead of the messages of PAM. Needs Patch202.
+Patch203:       https://raw.githubusercontent.com/jhenrique09/aurora-silicon-dde/refs/heads/main/packages/treeland/aurora-0102-lockscreen-show-own-texts-for-the-fingerprint-reader.patch
 # aurora-silicon-dde: follow a mode list that changes in a running session, like
 # the one of the internal panel when the notch is hidden or shown. Needs
 # dde-wlroots 0.20.2-16.*.aurora3, which reports the change; it is linked
@@ -248,6 +251,13 @@ popd
 #   dh_installsystemd --no-start --no-stop-on-upgrade
 
 %changelog
+* Sat Dec 26 2026 aurora-silicon-dde <noreply@invalid> - 0.12.6-4.20261226gitd8e57fe.aurora9
+- Lock screen: say "Too many attempts" when the fingerprint reader gave up.
+
+* Sat Dec 26 2026 aurora-silicon-dde <noreply@invalid> - 0.12.6-4.20261226gitd8e57fe.aurora8
+- Lock screen: stable, translatable hints for the fingerprint reader instead
+  of the PAM messages, which changed with every touch.
+
 * Sat Dec 26 2026 aurora-silicon-dde <noreply@invalid> - 0.12.6-4.20261226gitd8e57fe.aurora7
 - Unified build: .aurora6 plus the two changes that lived in variants of
   .aurora5.ctm1.

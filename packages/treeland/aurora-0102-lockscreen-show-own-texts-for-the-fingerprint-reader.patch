@@ -1,0 +1,261 @@
+From: aurora-silicon-dde <noreply@invalid>
+Date: Sat, 26 Dec 2026 14:30:00 -0300
+Subject: [PATCH] lockscreen: show own texts for the fingerprint reader
+
+The lock screen showed the messages of the PAM conversation that DDM runs
+for the fingerprint reader. They change with every touch ("Place your
+finger on the reader", "Failed to match fingerprint", "Verification timed
+out"), so the hint under the password field kept flipping, they come in the
+locale of the daemon, and the prompt stayed on the screen in cases where
+the reader no longer answered.
+
+GreeterProxy now exposes what there is to say instead of the PAM text
+(fingerprintPrompt: nothing, ready, no match, password required), and
+UserInput.qml has one translatable text for each. After a rejected touch
+the hint keeps saying so until the conversation ends, instead of going
+back to the first prompt.
+
+Applies on top of aurora-0101.
+---
+  src/greeter/greeterproxy.cpp                            | 32 +++++++++++++++++++++-----------
+  src/greeter/greeterproxy.h                              | 31 ++++++++++++++++++++-----------
+  src/plugins/lockscreen/qml/UserInput.qml                | 31 +++++++++++++++++++++----------
+  src/plugins/lockscreen/translations/lockscreen.pt_BR.ts | 15 +++++++++++++++
+  4 files changed, 77 insertions(+), 32 deletions(-)
+
+diff --git a/src/greeter/greeterproxy.cpp b/src/greeter/greeterproxy.cpp
+index 38c0f40..134b95d 100644
+--- a/src/greeter/greeterproxy.cpp
++++ b/src/greeter/greeterproxy.cpp
+@@ -608,12 +608,12 @@ void GreeterProxy::syncHasActiveSession()
+ // Fingerprint on the lockscreen //
+ ///////////////////////////////////
+ 
+-void GreeterProxy::setFingerprintMessage(const QString &message)
++void GreeterProxy::setFingerprintPrompt(int prompt)
+ {
+-    if (m_fingerprintMessage == message)
++    if (m_fingerprintPrompt == prompt)
+         return;
+-    m_fingerprintMessage = message;
+-    Q_EMIT fingerprintMessageChanged();
++    m_fingerprintPrompt = prompt;
++    Q_EMIT fingerprintPromptChanged();
+ }
+ 
+ void GreeterProxy::syncFingerprint()
+@@ -678,7 +678,7 @@ void GreeterProxy::stopFingerprint()
+     m_fingerprintTimer->stop();
+     m_fingerprintPhase = FingerprintPhase::Off;
+     m_fingerprintUser.clear();
+-    setFingerprintMessage(QString());
++    setFingerprintPrompt(NoFingerprintPrompt);
+ }
+ 
+ void GreeterProxy::onFingerprintStatus(const QString &user, quint32 state, const QString &text)
+@@ -687,10 +687,18 @@ void GreeterProxy::onFingerprintStatus(const QString &user, quint32 state, const
+     if (m_fingerprintPhase != FingerprintPhase::Running || user != m_fingerprintUser)
+         return;
+ 
++    // The texts DDM sends along are those of PAM and are not shown.
++    Q_UNUSED(text)
++
+     switch (FingerprintState(state)) {
+     case FingerprintState::Listening:
++        // PAM prompts again after every rejected touch. Keep saying that the
++        // last one was rejected, so that the hint does not flip back and forth.
++        if (m_fingerprintPrompt != FingerprintNoMatch)
++            setFingerprintPrompt(FingerprintReady);
++        break;
+     case FingerprintState::Retry:
+-        setFingerprintMessage(text);
++        setFingerprintPrompt(FingerprintNoMatch);
+         break;
+     case FingerprintState::Failed:
+         if (m_fingerprintRestarts < kFingerprintMaxRestarts) {
+@@ -699,19 +707,21 @@ void GreeterProxy::onFingerprintStatus(const QString &user, quint32 state, const
+             m_fingerprintTimer->start();
+         } else {
+             m_fingerprintPhase = FingerprintPhase::Blocked;
+-            setFingerprintMessage(QString());
++            setFingerprintPrompt(FingerprintPasswordRequired);
+         }
+         break;
+     case FingerprintState::TimedOut:
+         m_fingerprintPhase = FingerprintPhase::Idle;
+-        setFingerprintMessage(QString());
++        setFingerprintPrompt(NoFingerprintPrompt);
+         break;
+     case FingerprintState::Unavailable:
+     default:
+-        // Password only until the screen is locked again. The text, if any,
+-        // says why ("Too many failed fingerprint attempts...").
++        // Password only until the screen is locked again. Say so if touches
++        // were rejected; a reader that was never usable is not mentioned.
+         m_fingerprintPhase = FingerprintPhase::Blocked;
+-        setFingerprintMessage(text);
++        setFingerprintPrompt(m_fingerprintPrompt == FingerprintNoMatch
++                                 ? FingerprintPasswordRequired
++                                 : NoFingerprintPrompt);
+         break;
+     }
+ }
+diff --git a/src/greeter/greeterproxy.h b/src/greeter/greeterproxy.h
+index 3e18c85..bfc7d2d 100644
+--- a/src/greeter/greeterproxy.h
++++ b/src/greeter/greeterproxy.h
+@@ -49,7 +49,7 @@ class GreeterProxy
+     Q_PROPERTY(WaylandServer::ShutdownMenuFocus shutdownMenuFocus READ shutdownMenuFocus NOTIFY shutdownMenuFocusChanged)
+     Q_PROPERTY(bool    showAnimation    READ showAnimation    NOTIFY showAnimationChanged)
+     Q_PROPERTY(bool    hasActiveSession READ hasActiveSession NOTIFY hasActiveSessionChanged)
+-    Q_PROPERTY(QString fingerprintMessage READ fingerprintMessage NOTIFY fingerprintMessageChanged)
++    Q_PROPERTY(int     fingerprintPrompt READ fingerprintPrompt NOTIFY fingerprintPromptChanged)
+ 
+ public:
+     explicit GreeterProxy(QObject *parent = nullptr);
+@@ -178,14 +178,15 @@ public:
+     inline bool hasActiveSession() const { return m_hasActiveSession; };
+ 
+     /**
+-     * @brief Get what the fingerprint reader says to the owner of the locked
+-     * session: the prompt or the last error of the PAM conversation DDM runs
+-     * next to the password prompt.
+-     * QML elements should show it as a hint while it is not empty.
++     * @brief What the lock screen should say about the fingerprint reader
+      *
+-     * @return Message, empty while the reader is not in use
++     * The texts of the PAM conversation DDM runs next to the password prompt
++     * are not shown: they change with every touch and come in the locale of
++     * the daemon. QML elements show a text of their own for each value.
++     *
++     * @return FingerprintPrompt value
+      */
+-    inline const QString &fingerprintMessage() const { return m_fingerprintMessage; };
++    inline int fingerprintPrompt() const { return m_fingerprintPrompt; };
+ 
+     /////////////////////////////
+     // Public property setters //
+@@ -390,8 +391,8 @@ Q_SIGNALS:
+     /** @brief Emitted when hasActiveSession changes. See hasActiveSession() */
+     void hasActiveSessionChanged (bool hasActiveSession);
+ 
+-    /** @brief Emitted when fingerprintMessage changes. See fingerprintMessage() */
+-    void fingerprintMessageChanged();
++    /** @brief Emitted when fingerprintPrompt changes. See fingerprintPrompt() */
++    void fingerprintPromptChanged();
+ 
+ private:
+ 
+@@ -443,6 +444,14 @@ private:
+      * Fingerprint state for the user shown by the lockscreen, from the
+      * moment the reader is wanted until it is not wanted any more.
+      */
++    /** Values of fingerprintPrompt. UserInput.qml has a text for each. */
++    enum FingerprintPrompt {
++        NoFingerprintPrompt = 0,     // the reader is not in use
++        FingerprintReady,            // the reader listens
++        FingerprintNoMatch,          // a touch was rejected, the reader still listens
++        FingerprintPasswordRequired, // touches were rejected and the reader gave up
++    };
++
+     enum class FingerprintPhase {
+         Off,     ///< Not wanted: unlocked, login screen, asleep, no DDM support
+         Running, ///< DDM was asked to listen
+@@ -466,7 +475,7 @@ private:
+     /** @brief Handle DaemonMessages::FingerprintStatus. */
+     void onFingerprintStatus(const QString &user, quint32 state, const QString &text);
+ 
+-    void setFingerprintMessage(const QString &message);
++    void setFingerprintPrompt(int prompt);
+ 
+     /////////////////////
+     // Property values //
+@@ -510,5 +519,5 @@ private:
+     int m_fingerprintRestarts { 0 };
+     int m_fingerprintWakeups { 0 };
+     QTimer *m_fingerprintTimer { nullptr };
+-    QString m_fingerprintMessage;
++    int m_fingerprintPrompt { NoFingerprintPrompt };
+ };
+diff --git a/src/plugins/lockscreen/qml/UserInput.qml b/src/plugins/lockscreen/qml/UserInput.qml
+index c4afd29..02bd742 100644
+--- a/src/plugins/lockscreen/qml/UserInput.qml
++++ b/src/plugins/lockscreen/qml/UserInput.qml
+@@ -17,12 +17,25 @@ Item {
+     property bool showUserNotFoundError: false
+     property bool noPasswdLogin: false
+ 
+-    // What the fingerprint reader says while it listens for the owner of the
+-    // locked session. Empty on the login screen and whenever the reader is
+-    // not in use; the password works either way.
+-    readonly property string fingerprintHint: (GreeterProxy.isLocked && GreeterProxy.hasActiveSession
+-                                               && !loginGroup.enteringOtherUser)
+-                                              ? GreeterProxy.fingerprintMessage : ""
++    // What to say about the fingerprint reader while it listens for the owner
++    // of the locked session (GreeterProxy::FingerprintPrompt). Empty on the
++    // login screen and whenever the reader is not in use; the password works
++    // either way.
++    readonly property string fingerprintHint: {
++        if (!GreeterProxy.isLocked || !GreeterProxy.hasActiveSession
++                || loginGroup.enteringOtherUser)
++            return ""
++        switch (GreeterProxy.fingerprintPrompt) {
++        case 1:
++            return qsTr("Use your fingerprint or enter the password")
++        case 2:
++            return qsTr("Fingerprint not recognized. Try again or enter the password")
++        case 3:
++            return qsTr("Too many attempts. Enter the password")
++        default:
++            return ""
++        }
++    }
+ 
+     /**************/
+     /* Components */
+@@ -367,8 +380,6 @@ Item {
+         visible: !loginGroup.enteringOtherUser || loginGroup.showUserNotFoundError
+         font: D.DTK.fontManager.t8
+         color: Qt.rgba(1.0, 1.0, 1.0, 0.7)
+-        // The fingerprint messages come from PAM.
+-        textFormat: Text.PlainText
+         anchors {
+             horizontalCenter: parent.horizontalCenter
+             top: userCol.bottom
+@@ -462,8 +473,8 @@ Item {
+             }
+         }
+ 
+-        function onFingerprintMessageChanged() {
+-            // A new message of the reader replaces "Password is incorrect.";
++        function onFingerprintPromptChanged() {
++            // A new hint about the reader replaces "Password is incorrect.";
+             // the end of one does not.
+             if (loginGroup.fingerprintHint.length > 0 && !loginGroup.showUserNotFoundError)
+                 resetHint()
+diff --git a/src/plugins/lockscreen/translations/lockscreen.pt_BR.ts b/src/plugins/lockscreen/translations/lockscreen.pt_BR.ts
+index e635ec3..1f4b7e7 100644
+--- a/src/plugins/lockscreen/translations/lockscreen.pt_BR.ts
++++ b/src/plugins/lockscreen/translations/lockscreen.pt_BR.ts
+@@ -88,6 +88,21 @@
+         <source>Password is incorrect.</source>
+         <translation>A senha está incorreta.</translation>
+     </message>
++    <message>
++        <location filename="../qml/UserInput.qml"/>
++        <source>Use your fingerprint or enter the password</source>
++        <translation>Use a digital ou digite a senha</translation>
++    </message>
++    <message>
++        <location filename="../qml/UserInput.qml"/>
++        <source>Fingerprint not recognized. Try again or enter the password</source>
++        <translation>Digital não reconhecida. Tente de novo ou digite a senha</translation>
++    </message>
++    <message>
++        <location filename="../qml/UserInput.qml"/>
++        <source>Too many attempts. Enter the password</source>
++        <translation>Excesso de tentativas. Digite a senha</translation>
++    </message>
+ </context>
+ <context>
+     <name>UserList</name>

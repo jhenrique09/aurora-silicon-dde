@@ -37,7 +37,7 @@ and nothing was built for x86_64.
 | Screen recorder | Works, encoded in software. The video stutters a little; not looked into |
 | System monitor | Sensors page (temperatures, fan speeds, power) and CPU temperature. GPU usage is missing: the kernel driver does not report it for this GPU firmware |
 | Keyboard | Mission Control key opens the multitasking view; screenshot keys |
-| Vulkan renderer | In use, turned on by hand with a drop-in for `treeland.service` that names the render node of the GPU. `aurora-dde-platform-vulkan` does the same and looks the node up at every start; it was built and not installed |
+| Vulkan renderer | In use. With the `dde-wlroots` of this repository Treeland finds the GPU by itself; the drop-in for `treeland.service` that named the render node was removed and is not needed anymore. `aurora-dde-platform-vulkan`, which looks the node up at every start, was built and not installed |
 | Force Touch trackpad settings | Packages installed. This Mac has a trackpad the settings do not apply to, so the page stays hidden and only that was checked |
 | Camera in Firefox | Fixed by the rebuilt `aurora-camera-denoise`, which is installed |
 
@@ -65,7 +65,7 @@ The patches are described in the README of each package.
 
 | Package | Release | What it fixes | Sent upstream |
 |---|---|---|---|
-| [treeland](packages/treeland/README.md) | `0.12.6-4.20261226gitd8e57fe.aurora7` | Brightness of the internal panel (backlight, no gamma LUT), perceptual brightness curve, square corners on popups shown again, Info key, lines around the cursor on a second output, night light through the CRTC color matrix, fingerprint on the lock screen, notch switch in a running session, ambient white point | Part of the brightness fix: [linuxdeepin/treeland#1919](https://github.com/linuxdeepin/treeland/pull/1919). Mode lists: [#1920](https://github.com/linuxdeepin/treeland/pull/1920) |
+| [treeland](packages/treeland/README.md) | `0.12.6-4.20261226gitd8e57fe.aurora9` | Brightness of the internal panel (backlight, no gamma LUT), perceptual brightness curve, square corners on popups shown again, Info key, lines around the cursor on a second output, night light through the CRTC color matrix, fingerprint on the lock screen, notch switch in a running session, ambient white point | Part of the brightness fix: [linuxdeepin/treeland#1919](https://github.com/linuxdeepin/treeland/pull/1919). Mode lists: [#1920](https://github.com/linuxdeepin/treeland/pull/1920) |
 | [dde-wlroots](packages/dde-wlroots/README.md) | `0.20.2-16.20261225git48a2276.aurora3` | CRTC color matrix, Vulkan renderer when the display device has no render node, mode lists that change at run time | Mode lists: [Fedora-Remix-DDE/dde-wlroots-enhanced#1](https://github.com/Fedora-Remix-DDE/dde-wlroots-enhanced/pull/1), [linuxdeepin/dde-wlroots#14](https://github.com/linuxdeepin/dde-wlroots/pull/14). Three patches are backports of wlroots commits |
 | [ddm](packages/ddm/README.md) | `0.5.0-20.aurora1` | Fingerprint or password on the Treeland lock screen | Not yet |
 | [dde-control-center](packages/dde-control-center/README.md) | `6.3.2-2.aurora9` | Main Screen selector, Identify labels, readable monitor names, fingerprint enrollment on Treeland | [linuxdeepin/dde-control-center#3802](https://github.com/linuxdeepin/dde-control-center/pull/3802), [#3803](https://github.com/linuxdeepin/dde-control-center/pull/3803) |
