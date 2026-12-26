@@ -1,6 +1,6 @@
 Name:           ddm
 Version:        0.5.0
-Release:        20%{?dist}.aurora2
+Release:        20%{?dist}.aurora3
 Summary:        Deepin Display Manager
 License:        GPL-2.0-or-later
 URL:            https://github.com/linuxdeepin/ddm
@@ -105,6 +105,12 @@ install -Dm644 %{SOURCE100} %{buildroot}%{_sysconfdir}/pam.d/ddm-fingerprint
 %{_libdir}/cmake/DDM/
 
 %changelog
+* Sat Dec 26 2026 aurora-silicon-dde <noreply@invalid> - 0.5.0-20.aurora3
+- Fingerprint unlock: a password or a finger that is accepted starts the
+  limit of six conversations a minute again.  Locking and unlocking a few
+  times in a minute used it up, and the lock screen then asked for the
+  password only, also right after the password had been typed.
+
 * Sat Dec 26 2026 aurora-silicon-dde <noreply@invalid> - 0.5.0-20.aurora2
 - Fingerprint unlock: a conversation counts towards the limit of three from
   the first touch the reader rejects, however it ends.  Before, only a

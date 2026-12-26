@@ -1,5 +1,5 @@
 From: aurora-silicon-dde <noreply@invalid>
-Date: Sat, 26 Dec 2026 15:47:08 -0300
+Date: Sat, 26 Dec 2026 16:31:11 -0300
 Subject: [PATCH] lockscreen: unlock a locked session with a fingerprint
 
 The lock screen of Treeland sends the user and the password to ddm, which
@@ -32,7 +32,8 @@ when the system goes to sleep. Three conversations in which the reader
 rejected a touch leave only the password until the user authenticates
 again. A conversation counts from its first rejection, however it ends,
 so one that is left to time out or that is cancelled is not a free try.
-The helper is started at most six times a minute.
+The helper is started at most six times a minute; a password or a
+finger that is accepted starts that minute again.
 
 Every failure is reported as a state of FingerprintStatus and never as
 LoginFailed, so the password prompt is not disturbed.
@@ -41,8 +42,8 @@ LoginFailed, so the password prompt is not disturbed.
  src/common/FingerprintProtocol.h |  41 +++++
  src/common/Messages.h            |  25 ++-
  src/daemon/CMakeLists.txt        |   1 +
- src/daemon/Display.cpp           | 243 ++++++++++++++++++++++++++-
- src/daemon/Display.h             |  64 ++++++++
+ src/daemon/Display.cpp           | 249 +++++++++++++++++++++++++++-
+ src/daemon/Display.h             |  67 ++++++++
  src/daemon/FingerprintAuth.cpp   | 345 +++++++++++++++++++++++++++++++++++++++
  src/daemon/FingerprintAuth.h     | 107 ++++++++++++
  src/daemon/SocketServer.cpp      |  35 +++-
@@ -51,7 +52,7 @@ LoginFailed, so the password prompt is not disturbed.
  src/helper/FingerprintHelper.cpp | 179 ++++++++++++++++++++
  src/helper/FingerprintHelper.h   |  22 +++
  src/helper/HelperApp.cpp         |   7 +
- 14 files changed, 1065 insertions(+), 10 deletions(-)
+ 14 files changed, 1074 insertions(+), 10 deletions(-)
 
 diff --git a/src/common/CMakeLists.txt b/src/common/CMakeLists.txt
 index 0792d44..456d077 100644
@@ -175,7 +176,7 @@ index 2726f79..f353c16 100644
      PowerManager.cpp
      SeatManager.cpp
 diff --git a/src/daemon/Display.cpp b/src/daemon/Display.cpp
-index 8dd98fb..008998e 100644
+index 8dd98fb..ba80c76 100644
 --- a/src/daemon/Display.cpp
 +++ b/src/daemon/Display.cpp
 @@ -27,6 +27,7 @@
@@ -186,7 +187,7 @@ index 8dd98fb..008998e 100644
  #include "Messages.h"
  #include "SeatManager.h"
  #include "SocketServer.h"
-@@ -65,6 +66,18 @@
+@@ -65,6 +66,21 @@
  #define STRINGIFY(x) #x
  
  namespace DDM {
@@ -198,14 +199,17 @@ index 8dd98fb..008998e 100644
 +    static constexpr int kFingerprintMaxFailedRuns = 3;
 +
 +    // Upper bound on how often a greeter can make the daemon start the
-+    // fingerprint helper, whatever the reason.
++    // fingerprint helper, whatever the reason. It is there for a greeter
++    // that keeps asking without anybody authenticating, so a password or a
++    // finger that is accepted starts the window again: locking and unlocking
++    // a few times in a minute must not take the reader away.
 +    static constexpr int kFingerprintMaxStarts = 6;
 +    static constexpr qint64 kFingerprintStartWindowMs = 60 * 1000;
 +
      static bool isTtyInUse(const QString &desiredTty) {
          char **sessions = nullptr;
          auto guard = qScopeGuard([&sessions] {
-@@ -383,6 +396,25 @@ namespace DDM {
+@@ -383,6 +399,25 @@ namespace DDM {
  
          // connect login result signals
          connect(this, &Display::loginFailed, m_socketServer, &SocketServer::loginFailed);
@@ -231,7 +235,7 @@ index 8dd98fb..008998e 100644
      }
  
      Display::~Display() {
-@@ -458,6 +490,9 @@ namespace DDM {
+@@ -458,6 +493,9 @@ namespace DDM {
          m_logoutSessionId.clear();
          m_logoutTty = 0;
  
@@ -241,18 +245,19 @@ index 8dd98fb..008998e 100644
          for (auto *auth : std::as_const(auths)) {
              disconnect(auth, &Auth::sessionFinished, nullptr, nullptr);
              delete auth;
-@@ -1027,6 +1062,10 @@ namespace DDM {
+@@ -1027,6 +1065,11 @@ namespace DDM {
              return;
          }
  
 +        // The greeter leaves the lock screen of whoever it was showing.
 +        cancelFingerprint("login accepted");
 +        m_fingerprintFailedRuns.remove(user);
++        m_fingerprintStarts.clear();
 +
          DaemonApp::instance()->displayManager()->setLastActivatedUser(user);
  
          if (!startUserSession(auth, session)) {
-@@ -1165,6 +1204,11 @@ namespace DDM {
+@@ -1165,6 +1208,11 @@ namespace DDM {
  
              qWarning() << "Session for user" << auth->user << "finished";
  
@@ -264,7 +269,7 @@ index 8dd98fb..008998e 100644
              if (auth->type == Treeland && !shuttingDown) {
                  if (lastTreeland) {
                      if (m_logoutState == LogoutState::None) {
-@@ -1280,6 +1324,9 @@ namespace DDM {
+@@ -1280,6 +1328,9 @@ namespace DDM {
              }
          }
  
@@ -274,7 +279,7 @@ index 8dd98fb..008998e 100644
          const bool lastTreeland = isLastActiveTreelandSession(auths, auth);
          const bool shuttingDown = systemIsShuttingDown();
          const uid_t uid = auth ? resolveUid(id, auth->user) : 0;
-@@ -1340,6 +1387,23 @@ namespace DDM {
+@@ -1340,6 +1391,24 @@ namespace DDM {
              return;
          }
  
@@ -282,6 +287,7 @@ index 8dd98fb..008998e 100644
 +        // and a fingerprint lockout of this daemon.
 +        cancelFingerprint("password accepted");
 +        m_fingerprintFailedRuns.remove(user);
++        m_fingerprintStarts.clear();
 +
 +        if (unlockSession(user))
 +            return;
@@ -298,7 +304,7 @@ index 8dd98fb..008998e 100644
          // Find the auth that started the session, which contains full informations
          for (auto *activeAuth : std::as_const(auths)) {
              if (activeAuth->user == user && !activeAuth->xdgSessionId.isEmpty()) {
-@@ -1355,15 +1419,180 @@ namespace DDM {
+@@ -1355,15 +1424,181 @@ namespace DDM {
                  else if (!daemonApp->seatdControl()->requestSwitchVt(activeAuth->tty))
                      qWarning() << "Failed to switch to session VT" << activeAuth->tty << "for user" << user;
                  qInfo() << "Successfully identified user" << user;
@@ -480,6 +486,7 @@ index 8dd98fb..008998e 100644
 +
 +            qInfo() << "[Display] Fingerprint accepted for user" << user;
 +            m_fingerprintFailedRuns.remove(user);
++            m_fingerprintStarts.clear();
 +            unlockSession(user);
 +        });
 +
@@ -487,7 +494,7 @@ index 8dd98fb..008998e 100644
      }
  }
 diff --git a/src/daemon/Display.h b/src/daemon/Display.h
-index 92e17b4..c7e1b74 100644
+index 92e17b4..5a316f5 100644
 --- a/src/daemon/Display.h
 +++ b/src/daemon/Display.h
 @@ -28,6 +28,7 @@
@@ -538,7 +545,7 @@ index 92e17b4..c7e1b74 100644
  
      private:
          /**
-@@ -217,6 +237,50 @@ namespace DDM {
+@@ -217,6 +237,53 @@ namespace DDM {
           */
          void recordLastLogin(const QString &user, const Session *session = nullptr);
  
@@ -582,7 +589,10 @@ index 92e17b4..c7e1b74 100644
 +        /** Whether the running conversation is already in that count. */
 +        bool m_fingerprintCounted{ false };
 +
-+        /** Start times of the latest conversations, for the rate limit. */
++        /**
++         * Start times of the conversations since somebody last
++         * authenticated, for the rate limit.
++         */
 +        QList<qint64> m_fingerprintStarts;
 +        QElapsedTimer m_fingerprintClock;
 +
