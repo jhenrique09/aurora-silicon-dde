@@ -20,7 +20,7 @@ M1 Max.
 | DDE from the Remix on top of the KDE image, with Plasma still installed | Done on the test machine, and in daily use |
 | The packages of this project | In use on the test machine, installed from RPMs built from the same specs and patches. The builds of the Copr have the same versions and were installed in a Fedora 45 container, not on the Mac |
 | Switching the display manager to ddm | Done on the test machine |
-| Removing KDE | **Not done.** Resolved with `dnf --assumeno` against the package database of the test machine: 498 packages go, none of them from the two Coprs, from a package group other than the KDE ones, or installed by hand |
+| Removing KDE | **Not done.** Resolved with `dnf --assumeno` on the test machine, with the command of step 5 as it is written: 498 packages go, none of them from the two Coprs, from a package group other than the KDE ones, or installed by hand |
 
 Expect to be the first to run the last step on real hardware. Read what dnf
 lists before you confirm it, and report what happens.
@@ -166,10 +166,30 @@ sudo dnf mark user git-core
 To keep a KDE application, Okular or Konsole for example, delete its name
 from the command. Its libraries then stay too.
 
+### The protection of plasma-desktop
+
+Aurora lists `plasma-desktop` among the protected packages of dnf
+(`/etc/dnf/protected.d/aurora-desktop.conf`, from `aurora-release`), so that
+nobody ends up without a desktop by accident. A plain `dnf remove` therefore
+stops with:
+
+```
+The operation would result in removing the following protected packages: plasma-desktop
+```
+
+With DDE as the desktop, removing it is the point. The first line below
+reads the list of protected packages in force and takes `plasma-desktop`, and
+nothing else, out of it; the second hands that list to this one command.
+Every other protection (`sudo`, `systemd`, the boot loader,
+`aurora-platform-core`) stays, and no file is changed.
+
 ### The command
 
 ```bash
-sudo dnf remove \
+keep=$(dnf --dump-main-config | sed -n 's/^protected_packages = //p' | tr ',' '\n' |
+  grep -v -e '^glob:' -e '^plasma-desktop$' -e '^$' | sort -u | paste -sd, -)
+
+sudo dnf remove --setopt="protected_packages=,$keep" \
   plasma-desktop plasma-workspace plasma-workspace-wallpapers plasma-desktop-doc \
   plasma-login-manager kcm-plasmalogin kde-settings-plasmalogin plasma-setup \
   plasma-welcome kwin kscreen kscreenlocker polkit-kde aurorae \
@@ -198,7 +218,7 @@ summary:
 - **Nothing but removals.** No installs, upgrades or downgrades.
 - **No package of DDE.** Nothing whose name starts with `dde-`, `deepin-`,
   `dtk` or `treeland`, and no `ddm`. To check the whole list, answer no,
-  then run the command again without `sudo` and with `--assumeno` after
+  then run the `dnf remove` again without `sudo` and with `--assumeno` after
   `remove`, piped through `grep -E '^ (dde|deepin|dtk|treeland|ddm)'`. It
   needs no root, removes nothing, and must print nothing.
 - **No package of the hardware.** No `kernel-aurora`, `mesa-aurora-*`,
