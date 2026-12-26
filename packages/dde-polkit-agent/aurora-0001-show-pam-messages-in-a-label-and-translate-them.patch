@@ -1,0 +1,256 @@
+From: aurora-silicon-dde <noreply@invalid>
+Date: Sat, 26 Dec 2026 15:00:00 -0300
+Subject: [PATCH] dialog: show the PAM messages in a label and translate them
+
+A PAM module that does not ask for a password talks to the user through
+informational and error messages.  pam_fprintd is the common case: it
+sends "Place your right index finger on the fingerprint reader" and
+then waits for the reader, and sends "Failed to match fingerprint" when
+the finger is rejected.
+
+The dialog used the informational message as the placeholder of the
+password field, where a sentence of that length is cut short, and kept
+the error message for a failure path that is only compiled with
+USE_DEEPIN_POLKIT, so it was never shown.
+
+Both also came out in English whatever the session language.  The text
+is produced by gettext inside polkit-agent-helper-1, which restores
+LANG and LANGUAGE after clearing its environment but, up to polkit 127,
+never calls setlocale(), so gettext stays in the C locale.  The dialog
+already looked the text up again in the "deepin-authentication" catalog
+for that reason; nothing did the same for other modules.
+
+Show both in word-wrapped labels under the password field, the error
+message first and in the warning colour.  The error is cleared when the user starts typing or
+picks another user; an error also clears the informational message,
+which a module that tries again sends again.  The placeholder is left
+to the prompts ("Password: ").
+
+Look the messages up in the "fprintd" and "Linux-PAM" catalogs too.  A
+text that is already translated, or that no catalog knows, is shown as
+it came, so this keeps working once the helper selects the locale
+itself.
+---
+ AuthDialog.cpp        | 78 +++++++++++++++++++++++++++++++++++++++++++++++++--
+ AuthDialog.h          |  6 ++++
+ policykitlistener.cpp |  4 +--
+ 3 files changed, 84 insertions(+), 4 deletions(-)
+
+diff --git a/AuthDialog.cpp b/AuthDialog.cpp
+index 2c52989..58020b1 100644
+--- a/AuthDialog.cpp
++++ b/AuthDialog.cpp
+@@ -15,6 +15,7 @@
+ #include <QSettings>
+ 
+ #include <DIcon>
++#include <DPalette>
+ #include <DGuiApplicationHelper>
+ 
+ #include <libintl.h>
+@@ -22,6 +23,28 @@
+ 
+ DWIDGET_USE_NAMESPACE
+ 
++// The messages of the PAM conversation arrive already formatted, and in
++// English when the program running the conversation did not select a locale
++// (polkit-agent-helper-1 up to polkit 127 does not), so look them up in the
++// catalogs of the PAM modules that may be talking to us. A message that is
++// already translated, or unknown, is returned unchanged.
++static QString translatePamMessage(const QString &message)
++{
++    static const char *const domains[] = { "deepin-authentication", "fprintd", "Linux-PAM" };
++
++    if (message.isEmpty())
++        return message;
++
++    const QByteArray msgid = message.toUtf8();
++    for (const char *domain : domains) {
++        const char *translated = dgettext(domain, msgid.constData());
++        if (translated != msgid.constData())
++            return QString::fromUtf8(translated);
++    }
++
++    return message;
++}
++
+ AuthDialog::AuthDialog(const QString &message,
+                        const QString &iconName)
+     : DDialog(message, QString(), nullptr)
+@@ -29,6 +52,8 @@ AuthDialog::AuthDialog(const QString &message,
+     , m_iconName(iconName)
+     , m_adminsCombo(new QComboBox(this))
+     , m_passwordInput(new DPasswordEdit(this))
++    , m_errorLabel(new DLabel(this))
++    , m_infoLabel(new DLabel(this))
+     , m_numTries(0)
+     , m_lockLimitTryNum(getLockLimitTryNum())
+     , m_unlockTimer(new QTimer(this))
+@@ -40,6 +65,9 @@ AuthDialog::AuthDialog(const QString &message,
+     connect(m_unlockTimer, &QTimer::timeout, this, &AuthDialog::onUnlockTimeout);
+ 
+     setlocale(LC_ALL, "");
++    bind_textdomain_codeset("deepin-authentication", "UTF-8");
++    bind_textdomain_codeset("fprintd", "UTF-8");
++    bind_textdomain_codeset("Linux-PAM", "UTF-8");
+ 
+     qDebug() << "lock limit: " << m_lockLimitTryNum;
+ 
+@@ -60,7 +88,7 @@ void AuthDialog::setError(const QString &error, bool alertImmediately)
+     } else if ("Verification failed, 2 chances left" == error) {
+         dgetText = tr("Verification failed, two chances left");
+     } else {
+-        dgetText = QString(dgettext("deepin-authentication", error.toUtf8()));
++        dgetText = translatePamMessage(error);
+     }
+     m_errorMsg = dgetText;
+     if (alertImmediately)
+@@ -72,13 +100,40 @@ void AuthDialog::setAuthInfo(const QString &info)
+     if ("Password" == info)
+         m_passwordInput->lineEdit()->setFocus();
+ 
+-    m_passwordInput->lineEdit()->setPlaceholderText(QString(dgettext("deepin-authentication", info.toStdString().c_str())));
++    m_passwordInput->lineEdit()->setPlaceholderText(translatePamMessage(info));
+ 
+     setButtonText(1, tr("Confirm", "button"));
+     getButton(1)->setAccessibleName("Confirm");
+     update();
+ }
+ 
++void AuthDialog::setInfoMessage(const QString &info)
++{
++    setStatusText(m_infoLabel, translatePamMessage(info));
++}
++
++void AuthDialog::setErrorMessage(const QString &error)
++{
++    setError(error);
++    // what was asked before failed; a module that tries again asks again
++    setStatusText(m_infoLabel, QString());
++    setStatusText(m_errorLabel, m_errorMsg);
++}
++
++void AuthDialog::setStatusText(DLabel *label, const QString &text)
++{
++    if (label->text() == text && label->isHidden() == text.isEmpty())
++        return;
++
++    label->setText(text);
++    label->setVisible(!text.isEmpty());
++
++    // let the dialog follow the height of the wrapped text, once the layout
++    // has seen the change
++    if (isVisible())
++        QMetaObject::invokeMethod(this, &AuthDialog::adjustSize, Qt::QueuedConnection);
++}
++
+ void AuthDialog::addOptions(QButtonGroup *bg)
+ {
+     QList<QAbstractButton *> btns = bg->buttons();
+@@ -222,6 +277,8 @@ void AuthDialog::on_userCB_currentIndexChanged(int /*index*/)
+     m_passwordInput->setAlert(false);
+     m_passwordInput->lineEdit()->setPlaceholderText("");
+     m_errorMsg = "";
++    setStatusText(m_errorLabel, QString());
++    setStatusText(m_infoLabel, QString());
+     m_numTries = 0;
+     m_unlockTimer->stop();
+ 
+@@ -334,6 +391,9 @@ void AuthDialog::authenticationFailure(bool &isLock, const QString &unlockTime)
+         return;
+     }
+ 
++    // the alert of the password field takes over from here
++    setStatusText(m_errorLabel, QString());
++
+     // 非锁定场景：显示错误提示并允许继续输入
+     if (m_errorMsg.isEmpty()) {
+         // 专业版错误信息现在由DA提供，考虑没有DA的版本，保留以前由agent提供错误的方案
+@@ -419,6 +479,19 @@ void AuthDialog::initUI()
+     addSpacing(6);
+     addContent(m_passwordInput);
+ 
++    // messages of the PAM conversation, e.g. "Place your finger on the reader"
++    addSpacing(4);
++    for (DLabel *label : { m_errorLabel, m_infoLabel }) {
++        label->setWordWrap(true);
++        label->setAlignment(Qt::AlignCenter);
++        label->setTextFormat(Qt::PlainText);
++        label->hide();
++        addContent(label);
++    }
++    m_errorLabel->setForegroundRole(DPalette::TextWarning);
++    m_errorLabel->setAccessibleName("ErrorMessage");
++    m_infoLabel->setAccessibleName("InfoMessage");
++
+     connect(this, &AuthDialog::buttonClicked, [this](int index, QString) {
+         switch (index) {
+         case 0:
+@@ -438,6 +511,7 @@ void AuthDialog::initUI()
+         if (text.length() > 0) {
+             m_passwordInput->setAlert(false);
+             m_errorMsg = "";
++            setStatusText(m_errorLabel, QString());
+         }
+     });
+ }
+diff --git a/AuthDialog.h b/AuthDialog.h
+index 03b34a4..297c173 100644
+--- a/AuthDialog.h
++++ b/AuthDialog.h
+@@ -6,6 +6,7 @@
+ #define AUTHDIALOG_H
+ 
+ #include <DDialog>
++#include <DLabel>
+ #include <DPasswordEdit>
+ 
+ #include <QWindow>
+@@ -51,6 +52,8 @@ public:
+     void createUserCB(const PolkitQt1::Identity::List &identities);
+ 
+     void setAuthInfo(const QString &info);
++    void setInfoMessage(const QString &info);
++    void setErrorMessage(const QString &error);
+ 
+     void addOptions(QButtonGroup *bg);
+ 
+@@ -75,6 +78,7 @@ protected:
+ private:
+     void initUI();
+     int getLockLimitTryNum();
++    void setStatusText(DLabel *label, const QString &text);
+     bool passwordIsExpired(PolkitQt1::Identity identity);
+ 
+ private slots:
+@@ -88,6 +92,8 @@ private:
+ 
+     QComboBox *m_adminsCombo;
+     DPasswordEdit *m_passwordInput;
++    DLabel *m_errorLabel;
++    DLabel *m_infoLabel;
+ 
+     int m_numTries;
+     int m_lockLimitTryNum;
+diff --git a/policykitlistener.cpp b/policykitlistener.cpp
+index 09ecef3..e79ec4b 100644
+--- a/policykitlistener.cpp
++++ b/policykitlistener.cpp
+@@ -206,7 +206,7 @@ void PolicyKitListener::showError(const QString &text)
+     qDebug() << "show error: " << text;
+ 
+     if (m_dialog && !text.isEmpty())
+-        m_dialog.data()->setError(text);
++        m_dialog.data()->setErrorMessage(text);
+ }
+ 
+ void PolicyKitListener::showInfo(const QString &info)
+@@ -214,7 +214,7 @@ void PolicyKitListener::showInfo(const QString &info)
+     qDebug() << "show info: " << info;
+ 
+     if (m_dialog && !info.isEmpty())
+-        m_dialog.data()->setAuthInfo(info);
++        m_dialog.data()->setInfoMessage(info);
+ 
+     if ("Verification successful" == info)
+         m_showInfoSuccess = true;
