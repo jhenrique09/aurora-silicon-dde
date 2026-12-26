@@ -1,0 +1,2136 @@
+From: aurora-silicon-dde <noreply@invalid>
+Date: Sat, 26 Dec 2026 12:00:00 -0300
+Subject: [PATCH] sensors: show hardware sensors and the CPU temperature
+
+The monitor shows no temperature, fan speed or power figure, on any
+machine.
+
+Read the hwmon chips from sysfs and show them:
+
+- the CPU page has the temperature of the CPU in the cell of its
+  summary table that was empty.  It is the hottest of the sensors that
+  belong to the CPU: the package of coretemp, Tctl of k10temp, the core
+  and cluster sensors of the SMC of Apple silicon (macsmc_hwmon), and
+  the "cpu thermal" zone of device tree platforms.
+- a new "Sensors" page, reached from the menu of the detail pages like
+  the others, lists the fans, power, temperature, voltage and current
+  channels of every chip.  A channel is named by its label; the chip,
+  and the device when the chip appears more than once, name the ones
+  without a label.  The entry is hidden on a machine with no sensor.
+
+The Sensors page also has the GPU of Apple silicon (AGX, drivers asahi,
+aurora and drm_aurora): its model, from the compatible string of the
+device, its temperature, from the SMC, and its utilisation, frequency,
+power and memory where the driver has the agx_stats and gpu_memory
+files.  The utilisation is the share of the time between two readings
+the GPU was busy, or the figure of the firmware when the driver does
+not count the busy time.
+
+The sensors are read when the monitor refreshes and only while one of
+the two pages is shown.
+
+Tested with the sysfs files of a MacBook Pro (16-inch, M1 Max, 2021),
+which the unit test carries.  That machine has no agx_stats file; its
+parsing is tested with samples in the format the driver writes.
+---
+ deepin-system-monitor-main/CMakeLists.txt         |   4 +
+ .../gui/cpu_summary_view_widget.cpp               |  16 +
+ .../gui/cpu_summary_view_widget.h                 |  11 +
+ .../gui/detail_view_stacked_widget.cpp            |  31 +
+ .../gui/detail_view_stacked_widget.h              |   2 +
+ .../gui/sensor_detail_view_widget.cpp             | 254 +++++++
+ .../gui/sensor_detail_view_widget.h               |  97 +++
+ .../system/hwmon_sensors.cpp                      | 571 ++++++++++++++++
+ deepin-system-monitor-main/system/hwmon_sensors.h | 133 ++++
+ tests/CMakeLists.txt                              |   7 +
+ .../system/ut_hwmon_sensors.cpp                   | 723 ++++++++++++++++++++
+ 11 files changed, 1849 insertions(+)
+
+diff --git a/deepin-system-monitor-main/CMakeLists.txt b/deepin-system-monitor-main/CMakeLists.txt
+index 1ebe14f..b87171a 100644
+--- a/deepin-system-monitor-main/CMakeLists.txt
++++ b/deepin-system-monitor-main/CMakeLists.txt
+@@ -248,6 +248,7 @@ set(HPP_GUI
+     gui/accounts_widget.h
+     gui/onlineicon.h
+     gui/user_list_view.h
++    gui/sensor_detail_view_widget.h
+ )
+ set(CPP_GUI
+     gui/base/base_detail_item_delegate.cpp
+@@ -295,6 +296,7 @@ set(CPP_GUI
+     gui/accounts_widget.cpp
+     gui/onlineicon.cpp
+     gui/user_list_view.cpp
++    gui/sensor_detail_view_widget.cpp
+ )
+ 
+ set(HPP_PROCESS
+@@ -377,6 +379,7 @@ set(HPP_SYSTEM
+     system/wireless.h
+     system/diskio_info.h
+     system/net_info.h
++    system/hwmon_sensors.h
+ )
+ set(CPP_SYSTEM
+     system/system_monitor.cpp
+@@ -405,6 +408,7 @@ set(CPP_SYSTEM
+     system/wireless.cpp
+     system/diskio_info.cpp
+     system/net_info.cpp
++    system/hwmon_sensors.cpp
+ )
+ 
+ set(HPP_WM
+diff --git a/deepin-system-monitor-main/gui/cpu_summary_view_widget.cpp b/deepin-system-monitor-main/gui/cpu_summary_view_widget.cpp
+index 34b9de4..19b9af7 100644
+--- a/deepin-system-monitor-main/gui/cpu_summary_view_widget.cpp
++++ b/deepin-system-monitor-main/gui/cpu_summary_view_widget.cpp
+@@ -14,6 +14,9 @@ CPUSummaryTableModel::CPUSummaryTableModel(CPUInfoModel *model, QObject *parent)
+ {
+     qCDebug(app) << "CPUSummaryTableModel constructor";
+     connect(m_model, &CPUInfoModel::modelUpdated, this, &CPUSummaryTableModel::onModelUpdated);
++
++    m_sensors.scan();
++    updateTemperature();
+ }
+ 
+ CPUSummaryTableModel::~CPUSummaryTableModel()
+@@ -24,9 +27,22 @@ CPUSummaryTableModel::~CPUSummaryTableModel()
+ void CPUSummaryTableModel::onModelUpdated()
+ {
+     qCDebug(app) << "CPUSummaryTableModel::onModelUpdated";
++    updateTemperature();
+     QAbstractTableModel::dataChanged(index(0, 0), index(9, 1));
+ }
+ 
++void CPUSummaryTableModel::updateTemperature()
++{
++    // every reading is a transaction with the chip, skip them while hidden
++    const auto *view = qobject_cast<QWidget *>(parent());
++    if (view && !view->isVisible() && !m_temperature.isEmpty())
++        return;
++
++    double celsius = 0;
++    m_sensors.refresh();
++    m_temperature = m_sensors.cpuTemperature(celsius) ? HwmonSensors::formatTemperature(celsius) : QStringLiteral("-");
++}
++
+ CPUDetailSummaryTable::CPUDetailSummaryTable(CPUInfoModel *dataModel, QWidget *parent)
+     : DTableView(parent)
+ {
+diff --git a/deepin-system-monitor-main/gui/cpu_summary_view_widget.h b/deepin-system-monitor-main/gui/cpu_summary_view_widget.h
+index ca04e26..c448014 100644
+--- a/deepin-system-monitor-main/gui/cpu_summary_view_widget.h
++++ b/deepin-system-monitor-main/gui/cpu_summary_view_widget.h
+@@ -23,6 +23,7 @@
+ #include "common/common.h"
+ #include "model/cpu_info_model.h"
+ #include "system/cpu_set.h"
++#include "system/hwmon_sensors.h"
+ #include "base/base_detail_item_delegate.h"
+ 
+ 
+@@ -64,6 +65,9 @@ public:
+ 
+ private:
+     CPUInfoModel *m_model;
++    // read on each update of the model
++    HwmonSensors m_sensors;
++    QString m_temperature;
+ 
+ protected:
+     int rowCount(const QModelIndex &) const
+@@ -144,6 +148,8 @@ protected:
+             case 9:
+                 if (column == 0)
+                     return QApplication::translate("CPUSummaryTableModel", "Version"); //版本号
++                else if (column == 1)
++                    return QApplication::translate("CPUSummaryTableModel", "Temperature");
+                 break;
+             default:
+                 break;
+@@ -215,6 +221,8 @@ protected:
+             case 9:
+                 if (column == 0)
+                     return m_model->osVersion();
++                else if (column == 1)
++                    return m_temperature;
+                 break;
+             default:
+                 break;
+@@ -242,6 +250,9 @@ protected:
+         return Qt::NoItemFlags;
+     }
+ 
++private:
++    void updateTemperature();
++
+ private slots:
+     void onModelUpdated();
+ 
+diff --git a/deepin-system-monitor-main/gui/detail_view_stacked_widget.cpp b/deepin-system-monitor-main/gui/detail_view_stacked_widget.cpp
+index 00cc924..45a05fc 100644
+--- a/deepin-system-monitor-main/gui/detail_view_stacked_widget.cpp
++++ b/deepin-system-monitor-main/gui/detail_view_stacked_widget.cpp
+@@ -8,6 +8,8 @@
+ #include "mem_detail_view_widget.h"
+ #include "netif_detail_view_widget.h"
+ #include "block_dev_detail_view_widget.h"
++#include "sensor_detail_view_widget.h"
++#include "system/hwmon_sensors.h"
+ #include "ddlog.h"
+ 
+ #include <DMenu>
+@@ -52,6 +54,10 @@ DetailViewStackedWidget::~DetailViewStackedWidget()
+         delete m_blockDevDetailWidget;
+         m_blockDevDetailWidget = nullptr;
+     }
++    if (m_sensorDetailWidget) {
++        delete m_sensorDetailWidget;
++        m_sensorDetailWidget = nullptr;
++    }
+ }
+ 
+ void DetailViewStackedWidget::addProcessWidget(QWidget *processWidget)
+@@ -156,6 +162,13 @@ void DetailViewStackedWidget::onDetailInfoClicked()
+             this->insertWidget(4, m_blockDevDetailWidget);
+         }
+         this->setCurrent(m_blockDevDetailWidget);
++    } else if (m_lastDteailWidgetName == "SensorDetailViewWidget") {
++        qCDebug(app) << "Switching to Sensors page";
++        if (m_sensorDetailWidget == nullptr) {
++            m_sensorDetailWidget = new SensorDetailViewWidget(this);
++            this->insertWidget(5, m_sensorDetailWidget);
++        }
++        this->setCurrent(m_sensorDetailWidget);
+     } else {
+         qCDebug(app) << "Switching to CPU page by default";
+         if (m_cpudetailWidget == nullptr) {
+@@ -189,17 +202,25 @@ void DetailViewStackedWidget::onShowPerformMenu(QPoint pos)
+         netifAct->setObjectName("NetifAct");
+         blockDevAct = m_menu->addAction(DApplication::translate("Process.Graph.View", "Disks"));
+         blockDevAct->setObjectName("BlockDevAct");
++        sensorAct = m_menu->addAction(DApplication::translate("Process.Graph.View", "Sensors"));
++        sensorAct->setObjectName("SensorAct");
++        // nothing to show on a machine without sensors, a virtual one for instance
++        core::system::HwmonSensors sensors;
++        sensors.scan();
++        sensorAct->setVisible(!sensors.isEmpty());
+ 
+         QActionGroup *actionGroup = new QActionGroup(m_menu);
+         actionGroup->addAction(cpuAct);
+         actionGroup->addAction(memAct);
+         actionGroup->addAction(netifAct);
+         actionGroup->addAction(blockDevAct);
++        actionGroup->addAction(sensorAct);
+ 
+         cpuAct->setCheckable(true);
+         memAct->setCheckable(true);
+         netifAct->setCheckable(true);
+         blockDevAct->setCheckable(true);
++        sensorAct->setCheckable(true);
+     }
+ 
+ 
+@@ -216,6 +237,8 @@ void DetailViewStackedWidget::onShowPerformMenu(QPoint pos)
+     } else if (this->currentWidget() == m_blockDevDetailWidget) {
+         qCDebug(app) << "Current widget is Disk, checking Disk action";
+         blockDevAct->setChecked(true);
++    } else if (this->currentWidget() == m_sensorDetailWidget) {
++        sensorAct->setChecked(true);
+     }
+ 
+     QAction *resAct = m_menu->exec(pos);
+@@ -251,6 +274,13 @@ void DetailViewStackedWidget::onShowPerformMenu(QPoint pos)
+             this->insertWidget(4, m_blockDevDetailWidget);
+         }
+         this->setCurrent(m_blockDevDetailWidget);
++    } else if (resAct == sensorAct) {
++        qCDebug(app) << "Sensors action triggered";
++        if (m_sensorDetailWidget == nullptr) {
++            m_sensorDetailWidget = new SensorDetailViewWidget(this);
++            this->insertWidget(5, m_sensorDetailWidget);
++        }
++        this->setCurrent(m_sensorDetailWidget);
+     }
+ }
+ 
+@@ -261,4 +291,5 @@ void DetailViewStackedWidget::deleteDetailPage()
+     DELETE_PAGE(m_memDetailWidget);
+     DELETE_PAGE(m_netifDetailWidget);
+     DELETE_PAGE(m_blockDevDetailWidget);
++    DELETE_PAGE(m_sensorDetailWidget);
+ }
+diff --git a/deepin-system-monitor-main/gui/detail_view_stacked_widget.h b/deepin-system-monitor-main/gui/detail_view_stacked_widget.h
+index d5e910d..c57d094 100644
+--- a/deepin-system-monitor-main/gui/detail_view_stacked_widget.h
++++ b/deepin-system-monitor-main/gui/detail_view_stacked_widget.h
+@@ -44,11 +44,13 @@ private:
+     QWidget *m_memDetailWidget = nullptr;
+     QWidget *m_netifDetailWidget = nullptr;
+     QWidget *m_blockDevDetailWidget = nullptr;
++    QWidget *m_sensorDetailWidget = nullptr;
+ 
+     QAction *cpuAct;
+     QAction *memAct;
+     QAction *netifAct;
+     QAction *blockDevAct;
++    QAction *sensorAct;
+ 
+     DMenu *m_menu = nullptr;
+ };
+diff --git a/deepin-system-monitor-main/gui/sensor_detail_view_widget.cpp b/deepin-system-monitor-main/gui/sensor_detail_view_widget.cpp
+new file mode 100644
+index 0000000..eb41ccb
+--- /dev/null
++++ b/deepin-system-monitor-main/gui/sensor_detail_view_widget.cpp
+@@ -0,0 +1,254 @@
++// SPDX-FileCopyrightText: 2026 aurora-silicon-dde contributors
++//
++// SPDX-License-Identifier: GPL-3.0-or-later
++
++#include "sensor_detail_view_widget.h"
++#include "base/base_detail_item_delegate.h"
++#include "common/common.h"
++#include "system/system_monitor.h"
++#include "ddlog.h"
++
++#include <DApplication>
++#include <DFontSizeManager>
++#include <DPalette>
++
++#include <QHeaderView>
++#include <QPainter>
++#include <QScrollArea>
++#include <QScrollBar>
++#include <QVBoxLayout>
++
++using namespace DDLog;
++using namespace core::system;
++using namespace common::format;
++
++#define SUMMARY_CHART_LINE_ALPH 0.13
++
++// height of a row, as set by BaseDetailItemDelegate
++static const int kRowHeight = 36;
++
++SensorGroupModel::SensorGroupModel(QObject *parent)
++    : QAbstractTableModel(parent)
++{
++}
++
++void SensorGroupModel::setRows(const Rows &rows)
++{
++    if (rows.size() != m_rows.size()) {
++        beginResetModel();
++        m_rows = rows;
++        endResetModel();
++    } else if (!rows.isEmpty()) {
++        m_rows = rows;
++        Q_EMIT dataChanged(index(0, 0), index(rowCount() - 1, 1));
++    }
++}
++
++int SensorGroupModel::rowCount(const QModelIndex &) const
++{
++    return (m_rows.size() + 1) / 2;
++}
++
++int SensorGroupModel::columnCount(const QModelIndex &) const
++{
++    return 2;
++}
++
++QVariant SensorGroupModel::data(const QModelIndex &index, int role) const
++{
++    if (!index.isValid())
++        return {};
++
++    if (role == Qt::ForegroundRole)
++        return DGuiApplicationHelper::instance()->applicationPalette().color(DPalette::Text);
++
++    // filled row by row: the left column first
++    const int pos = index.row() * 2 + index.column();
++    if (pos >= m_rows.size())
++        return {};
++
++    if (role == Qt::DisplayRole)
++        return m_rows.at(pos).first;
++    if (role == Qt::UserRole)
++        return m_rows.at(pos).second;
++    return {};
++}
++
++Qt::ItemFlags SensorGroupModel::flags(const QModelIndex &) const
++{
++    return Qt::NoItemFlags;
++}
++
++SensorGroupTable::SensorGroupTable(QWidget *parent)
++    : DTableView(parent)
++{
++    setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
++
++    horizontalHeader()->setVisible(false);
++    verticalHeader()->setVisible(false);
++    horizontalHeader()->setSectionResizeMode(QHeaderView::Stretch);
++    verticalHeader()->setSectionResizeMode(QHeaderView::Fixed);
++    verticalHeader()->setDefaultSectionSize(kRowHeight);
++    setGridStyle(Qt::NoPen);
++    setFrameShape(QFrame::NoFrame);
++    setVerticalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
++    setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
++    setFocusPolicy(Qt::NoFocus);
++
++    m_model = new SensorGroupModel(this);
++    setModel(m_model);
++    setItemDelegate(new BaseDetailItemDelegate(this));
++}
++
++void SensorGroupTable::setRows(const SensorGroupModel::Rows &rows)
++{
++    m_model->setRows(rows);
++    // the page scrolls, not the table
++    setFixedHeight(m_model->rowCount() * kRowHeight);
++}
++
++void SensorGroupTable::paintEvent(QPaintEvent *event)
++{
++    DTableView::paintEvent(event);
++
++    QPainter painter(viewport());
++    painter.setRenderHint(QPainter::Antialiasing, true);
++    const auto &palette = DGuiApplicationHelper::instance()->applicationPalette();
++    QColor frameColor = palette.color(DPalette::FrameBorder);
++    frameColor.setAlphaF(SUMMARY_CHART_LINE_ALPH);
++
++    painter.setPen(QPen(frameColor, 1, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
++    painter.setBrush(Qt::NoBrush);
++    painter.drawLine(horizontalHeader()->sectionSize(0) - 1, 2, horizontalHeader()->sectionSize(0) - 1, viewport()->height() - 2);
++    painter.drawRoundedRect(rect().adjusted(1, 1, -1, -1), 6, 6);
++}
++
++SensorDetailViewWidget::SensorDetailViewWidget(QWidget *parent)
++    : BaseDetailViewWidget(parent)
++{
++    qCDebug(app) << "SensorDetailViewWidget constructor";
++    setObjectName("SensorDetailViewWidget");
++    setTitle(DApplication::translate("Process.Graph.View", "Sensors"));
++
++    m_scrollArea = new QScrollArea(this);
++    m_scrollArea->setObjectName("SensorScrollArea");
++    m_scrollArea->setAccessibleName("SensorScrollArea");
++    m_scrollArea->setFrameShape(QFrame::NoFrame);
++    m_scrollArea->setWidgetResizable(true);
++    m_scrollArea->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
++    m_scrollArea->viewport()->setAutoFillBackground(false);
++
++    auto *content = new QWidget(m_scrollArea);
++    content->setAutoFillBackground(false);
++    m_groupLayout = new QVBoxLayout(content);
++    m_groupLayout->setContentsMargins(0, 0, 0, 0);
++    m_groupLayout->setSpacing(8);
++
++    m_fanGroup = addGroup(tr("Fans"), "Fans");
++    m_powerGroup = addGroup(tr("Power"), "Power");
++    m_gpuGroup = addGroup(tr("Graphics"), "Graphics");
++    m_temperatureGroup = addGroup(tr("Temperature"), "Temperature");
++    m_voltageGroup = addGroup(tr("Voltage"), "Voltage");
++    m_currentGroup = addGroup(tr("Current"), "Current");
++    m_groupLayout->addStretch(1);
++
++    m_scrollArea->setWidget(content);
++    m_centralLayout->addWidget(m_scrollArea);
++
++    m_sensors.scan();
++
++    detailFontChanged(DApplication::font());
++
++    onModelUpdate();
++    connect(SystemMonitor::instance(), &SystemMonitor::statInfoUpdated, this, &SensorDetailViewWidget::onModelUpdate);
++
++    connect(dynamic_cast<QGuiApplication *>(DApplication::instance()), &DApplication::fontChanged,
++            this, &SensorDetailViewWidget::detailFontChanged);
++}
++
++SensorDetailViewWidget::Group SensorDetailViewWidget::addGroup(const QString &title, const QString &name)
++{
++    Group group;
++    group.title = new DLabel(title, this);
++    group.title->setObjectName(name + "Title");
++    DFontSizeManager::instance()->bind(group.title, DFontSizeManager::T7, QFont::Medium);
++    group.table = new SensorGroupTable(this);
++    group.table->setObjectName(name + "Table");
++    group.table->setAccessibleName(name + "Table");
++
++    m_groupLayout->addWidget(group.title);
++    m_groupLayout->addWidget(group.table);
++    return group;
++}
++
++void SensorDetailViewWidget::setGroupRows(Group &group, const SensorGroupModel::Rows &rows)
++{
++    group.table->setRows(rows);
++    group.title->setVisible(!rows.isEmpty());
++    group.table->setVisible(!rows.isEmpty());
++}
++
++SensorGroupModel::Rows SensorDetailViewWidget::gpuRows() const
++{
++    SensorGroupModel::Rows rows;
++    const QList<AgxGpu> &gpus = m_sensors.gpus();
++    for (const AgxGpu &gpu : gpus) {
++        rows.append({tr("Model"), gpu.name});
++
++        double celsius = 0;
++        if (m_sensors.gpuTemperature(celsius))
++            rows.append({tr("Temperature"), HwmonSensors::formatTemperature(celsius)});
++        if (gpu.hasUsage)
++            rows.append({tr("Utilization"), QString::number(gpu.usage, 'f', 0) + "%"});
++        if (gpu.hasFrequency)
++            rows.append({tr("Frequency"), QStringLiteral("%1 MHz").arg(gpu.frequencyMHz, 0, 'f', 0)});
++        if (gpu.hasPower)
++            rows.append({tr("Power"), QStringLiteral("%1 W").arg(gpu.powerWatts, 0, 'f', 2)});
++        if (gpu.hasMemoryUsed) {
++            QString memory = formatUnit_memory_disk(gpu.memoryUsed, B, 1);
++            if (gpu.hasMemoryTotal)
++                memory += QStringLiteral(" / ") + formatUnit_memory_disk(gpu.memoryTotal, B, 1);
++            rows.append({tr("Memory"), memory});
++        }
++
++        // each GPU starts on the left
++        if (rows.size() % 2 != 0 && &gpu != &gpus.last())
++            rows.append({QString(), QString()});
++    }
++    return rows;
++}
++
++void SensorDetailViewWidget::onModelUpdate()
++{
++    // every reading is a transaction with the chip, skip them while hidden
++    if (!isVisible() && m_temperatureGroup.table->model()->rowCount() > 0)
++        return;
++
++    m_sensors.refresh();
++
++    auto rowsOf = [this](HwmonSensor::Type type) {
++        SensorGroupModel::Rows rows;
++        const QList<HwmonSensor> sensors = m_sensors.sensors(type);
++        for (const HwmonSensor &sensor : sensors) {
++            // a channel that cannot be read is not connected
++            if (sensor.valid)
++                rows.append({sensor.displayName, HwmonSensors::formatValue(sensor)});
++        }
++        return rows;
++    };
++
++    setGroupRows(m_fanGroup, rowsOf(HwmonSensor::Fan));
++    setGroupRows(m_powerGroup, rowsOf(HwmonSensor::Power));
++    setGroupRows(m_gpuGroup, gpuRows());
++    setGroupRows(m_temperatureGroup, rowsOf(HwmonSensor::Temperature));
++    setGroupRows(m_voltageGroup, rowsOf(HwmonSensor::Voltage));
++    setGroupRows(m_currentGroup, rowsOf(HwmonSensor::Current));
++}
++
++void SensorDetailViewWidget::detailFontChanged(const QFont &font)
++{
++    BaseDetailViewWidget::detailFontChanged(font);
++    const QList<Group> groups {m_fanGroup, m_powerGroup, m_gpuGroup, m_temperatureGroup, m_voltageGroup, m_currentGroup};
++    for (const Group &group : groups)
++        group.table->setFont(font);
++}
+diff --git a/deepin-system-monitor-main/gui/sensor_detail_view_widget.h b/deepin-system-monitor-main/gui/sensor_detail_view_widget.h
+new file mode 100644
+index 0000000..aae1c44
+--- /dev/null
++++ b/deepin-system-monitor-main/gui/sensor_detail_view_widget.h
+@@ -0,0 +1,97 @@
++// SPDX-FileCopyrightText: 2026 aurora-silicon-dde contributors
++//
++// SPDX-License-Identifier: GPL-3.0-or-later
++
++#ifndef SENSOR_DETAIL_VIEW_WIDGET_H
++#define SENSOR_DETAIL_VIEW_WIDGET_H
++
++#include "base/base_detail_view_widget.h"
++#include "system/hwmon_sensors.h"
++
++#include <DLabel>
++#include <DTableView>
++
++#include <QAbstractTableModel>
++#include <QList>
++#include <QPair>
++
++class QScrollArea;
++
++/**
++ * @brief Name and value pairs, laid out in two columns
++ */
++class SensorGroupModel : public QAbstractTableModel
++{
++    Q_OBJECT
++public:
++    using Rows = QList<QPair<QString, QString>>;
++
++    explicit SensorGroupModel(QObject *parent = nullptr);
++
++    void setRows(const Rows &rows);
++
++    int rowCount(const QModelIndex &parent = QModelIndex()) const override;
++    int columnCount(const QModelIndex &parent = QModelIndex()) const override;
++    QVariant data(const QModelIndex &index, int role) const override;
++    Qt::ItemFlags flags(const QModelIndex &index) const override;
++
++private:
++    Rows m_rows;
++};
++
++/**
++ * @brief Table of one group of sensors, in the style of the summary tables
++ */
++class SensorGroupTable : public DTableView
++{
++    Q_OBJECT
++public:
++    explicit SensorGroupTable(QWidget *parent = nullptr);
++
++    void setRows(const SensorGroupModel::Rows &rows);
++
++protected:
++    void paintEvent(QPaintEvent *event) override;
++
++private:
++    SensorGroupModel *m_model;
++};
++
++/**
++ * @brief Sensors detail view widget
++ */
++class SensorDetailViewWidget : public BaseDetailViewWidget
++{
++    Q_OBJECT
++
++public:
++    explicit SensorDetailViewWidget(QWidget *parent = nullptr);
++
++public slots:
++    void detailFontChanged(const QFont &font);
++    void onModelUpdate();
++
++private:
++    struct Group {
++        DLabel *title {nullptr};
++        SensorGroupTable *table {nullptr};
++    };
++
++    Group addGroup(const QString &title, const QString &name);
++    void setGroupRows(Group &group, const SensorGroupModel::Rows &rows);
++    SensorGroupModel::Rows gpuRows() const;
++
++private:
++    core::system::HwmonSensors m_sensors;
++
++    QScrollArea *m_scrollArea;
++    QVBoxLayout *m_groupLayout;
++    Group m_fanGroup;
++    Group m_powerGroup;
++    Group m_gpuGroup;
++    Group m_temperatureGroup;
++    Group m_voltageGroup;
++    Group m_currentGroup;
++};
++
++#endif // SENSOR_DETAIL_VIEW_WIDGET_H
+diff --git a/deepin-system-monitor-main/system/hwmon_sensors.cpp b/deepin-system-monitor-main/system/hwmon_sensors.cpp
+new file mode 100644
+index 0000000..3cc1e51
+--- /dev/null
++++ b/deepin-system-monitor-main/system/hwmon_sensors.cpp
+@@ -0,0 +1,571 @@
++// SPDX-FileCopyrightText: 2026 aurora-silicon-dde contributors
++//
++// SPDX-License-Identifier: GPL-3.0-or-later
++
++#include "hwmon_sensors.h"
++
++#include <QDir>
++#include <QElapsedTimer>
++#include <QFile>
++#include <QFileInfo>
++#include <QHash>
++#include <QRegularExpression>
++
++#include <algorithm>
++
++namespace core {
++namespace system {
++
++namespace {
++
++// sane range for a temperature of a chip, in degree Celsius
++const double kMinTemperature = -40.0;
++const double kMaxTemperature = 150.0;
++
++bool readFile(const QString &path, QByteArray &out)
++{
++    QFile file(path);
++    if (!file.open(QIODevice::ReadOnly))
++        return false;
++    // sysfs files report a size of 4096 or 0, read what is there
++    out = file.read(65536);
++    return file.error() == QFileDevice::NoError;
++}
++
++int numberOf(const QString &name, int prefixLength)
++{
++    int end = prefixLength;
++    while (end < name.size() && name.at(end).isDigit())
++        ++end;
++    return name.mid(prefixLength, end - prefixLength).toInt();
++}
++
++struct ChannelKind {
++    const char *prefix;
++    HwmonSensor::Type type;
++    double scale;
++};
++
++const ChannelKind kChannelKinds[] = {
++    {"temp", HwmonSensor::Temperature, 1000.0},
++    {"fan", HwmonSensor::Fan, 1.0},
++    {"power", HwmonSensor::Power, 1000000.0},
++    {"in", HwmonSensor::Voltage, 1000.0},
++    {"curr", HwmonSensor::Current, 1000.0},
++};
++
++double scaleOf(HwmonSensor::Type type)
++{
++    for (const ChannelKind &kind : kChannelKinds) {
++        if (kind.type == type)
++            return kind.scale;
++    }
++    return 1.0;
++}
++
++bool inTemperatureRange(const HwmonSensor &sensor)
++{
++    return sensor.valid && sensor.type == HwmonSensor::Temperature
++           && sensor.value >= kMinTemperature && sensor.value <= kMaxTemperature;
++}
++
++// 0: not a CPU sensor. Lower ranks are preferred, only the sensors of the
++// best rank found are used.
++int cpuSensorRank(const HwmonSensor &sensor)
++{
++    const QString &label = sensor.label;
++
++    // Intel, Documentation/hwmon/coretemp.rst
++    if (sensor.chip == QLatin1String("coretemp")) {
++        if (label.startsWith(QLatin1String("Package id")))
++            return 1;
++        if (label.startsWith(QLatin1String("Core")))
++            return 2;
++        return 0;
++    }
++
++    // AMD, Documentation/hwmon/k10temp.rst
++    if (sensor.chip == QLatin1String("k10temp")) {
++        if (label == QLatin1String("Tctl"))
++            return 1;
++        if (label == QLatin1String("Tdie"))
++            return 2;
++        return 0;
++    }
++
++    // Apple silicon: the SMC has one sensor per core or per cluster, named
++    // "E-cluster Te00", "P0-cluster Tp00", "P-core 1", "CPU Tp01" and so on
++    // depending on the machine, and one for the whole die.
++    if (sensor.chip == QLatin1String("macsmc_hwmon")) {
++        static const QRegularExpression core(QStringLiteral("^(?:[EP]\\d*-(?:cluster|core)\\b|CPU T[ep])"));
++        if (core.match(label).hasMatch())
++            return 1;
++        if (label == QLatin1String("SoC Die Temperature") || label == QLatin1String("CPU Die Max"))
++            return 2;
++        return 0;
++    }
++
++    if (sensor.chip == QLatin1String("apple_pmp"))
++        return 3;
++
++    // thermal zones of device tree platforms, such as "cpu_thermal"
++    if (sensor.chip.contains(QLatin1String("cpu"), Qt::CaseInsensitive)
++            && sensor.chip.contains(QLatin1String("thermal"), Qt::CaseInsensitive))
++        return 3;
++
++    return 0;
++}
++
++bool isGpuSensor(const HwmonSensor &sensor)
++{
++    return sensor.chip == QLatin1String("macsmc_hwmon") && sensor.label.startsWith(QLatin1String("GPU "));
++}
++
++// "key value" lines, as written by the Apple AGX GPU driver
++QHash<QByteArray, QByteArray> parseKeyValueLines(const QByteArray &data)
++{
++    QHash<QByteArray, QByteArray> values;
++    const QList<QByteArray> lines = data.split('\n');
++    for (const QByteArray &rawLine : lines) {
++        const QByteArray line = rawLine.trimmed();
++        const int sep = line.indexOf(' ');
++        if (sep <= 0)
++            continue;
++        values.insert(line.left(sep), line.mid(sep + 1).trimmed());
++    }
++    return values;
++}
++
++// false when the key is missing or its value is a word such as "unsupported"
++bool numberOfKey(const QHash<QByteArray, QByteArray> &values, const char *key, quint64 &out)
++{
++    const auto it = values.constFind(key);
++    if (it == values.constEnd())
++        return false;
++    bool ok = false;
++    const quint64 parsed = it.value().toULongLong(&ok);
++    if (ok)
++        out = parsed;
++    return ok;
++}
++
++} // namespace
++
++HwmonSensors::HwmonSensors(const QString &sysRoot)
++    : m_sysRoot(sysRoot)
++{
++}
++
++void HwmonSensors::scan()
++{
++    m_sensors.clear();
++    m_gpus.clear();
++    scanChips();
++    buildDisplayNames();
++    scanGpus();
++}
++
++void HwmonSensors::scanChips()
++{
++    const QDir classDir(m_sysRoot + QStringLiteral("/class/hwmon"));
++    QStringList chips = classDir.entryList({QStringLiteral("hwmon*")}, QDir::Dirs | QDir::NoDotAndDotDot);
++    std::sort(chips.begin(), chips.end(), [](const QString &a, const QString &b) {
++        return numberOf(a, 5) < numberOf(b, 5);
++    });
++
++    for (const QString &chipDirName : std::as_const(chips)) {
++        const QString chipPath = classDir.filePath(chipDirName);
++        QByteArray name;
++        if (!readFile(chipPath + QStringLiteral("/name"), name))
++            continue;
++        const QString chipName = QString::fromUtf8(name).trimmed();
++        const QString device = QFileInfo(QFileInfo(chipPath + QStringLiteral("/device")).canonicalFilePath()).fileName();
++
++        const QDir chipDir(chipPath);
++        for (const ChannelKind &kind : kChannelKinds) {
++            const QString prefix = QLatin1String(kind.prefix);
++            QStringList inputs = chipDir.entryList({prefix + QStringLiteral("*_input")}, QDir::Files);
++            if (kind.type == HwmonSensor::Power) {
++                // some chips only have an average
++                const QStringList averages = chipDir.entryList({prefix + QStringLiteral("*_average")}, QDir::Files);
++                for (const QString &average : averages) {
++                    const QString input = prefix + QString::number(numberOf(average, prefix.size())) + QStringLiteral("_input");
++                    if (!inputs.contains(input))
++                        inputs.append(average);
++                }
++            }
++            std::sort(inputs.begin(), inputs.end(), [&prefix](const QString &a, const QString &b) {
++                return numberOf(a, prefix.size()) < numberOf(b, prefix.size());
++            });
++
++            for (const QString &input : std::as_const(inputs)) {
++                // "in" also matches "intrusion", "curr" only itself
++                if (input.size() <= prefix.size() || !input.at(prefix.size()).isDigit())
++                    continue;
++
++                HwmonSensor sensor;
++                sensor.type = kind.type;
++                sensor.index = numberOf(input, prefix.size());
++                sensor.chip = chipName;
++                sensor.device = device;
++                sensor.valuePath = chipDir.filePath(input);
++
++                QByteArray label;
++                if (readFile(chipDir.filePath(prefix + QString::number(sensor.index) + QStringLiteral("_label")), label))
++                    sensor.label = QString::fromUtf8(label).trimmed();
++
++                m_sensors.append(sensor);
++            }
++        }
++    }
++}
++
++void HwmonSensors::buildDisplayNames()
++{
++    // A label names the sensor, the chip names a sensor without one. Some
++    // drivers label their only channel with the bare kind of the channel.
++    auto hasOwnLabel = [](const HwmonSensor &sensor) {
++        return !sensor.label.isEmpty() && sensor.label.compare(QLatin1String("temp"), Qt::CaseInsensitive) != 0;
++    };
++    auto countNames = [this]() {
++        QHash<QPair<int, QString>, int> count;
++        for (const HwmonSensor &sensor : std::as_const(m_sensors))
++            ++count[qMakePair(int(sensor.type), sensor.displayName)];
++        return count;
++    };
++
++    // labelled channels of each kind a chip has
++    QHash<QPair<int, QString>, int> labelled;
++    for (const HwmonSensor &sensor : std::as_const(m_sensors)) {
++        if (hasOwnLabel(sensor))
++            ++labelled[qMakePair(int(sensor.type), sensor.valuePath.section('/', 0, -2))];
++    }
++
++    for (HwmonSensor &sensor : m_sensors) {
++        if (!hasOwnLabel(sensor))
++            sensor.displayName = sensor.chip;
++        else if (labelled.value(qMakePair(int(sensor.type), sensor.valuePath.section('/', 0, -2))) > 1)
++            sensor.displayName = sensor.label;
++        else
++            // a lone label, "Composite" of an NVMe drive, says little by itself
++            sensor.displayName = QStringLiteral("%1 %2").arg(sensor.chip, sensor.label);
++    }
++
++    // same name twice: tell the chips apart
++    auto count = countNames();
++    for (HwmonSensor &sensor : m_sensors) {
++        if (count.value(qMakePair(int(sensor.type), sensor.displayName)) < 2)
++            continue;
++        const QString &detail = hasOwnLabel(sensor) ? sensor.chip : sensor.device;
++        if (!detail.isEmpty())
++            sensor.displayName = QStringLiteral("%1 (%2)").arg(sensor.displayName, detail);
++    }
++
++    // still the same: channels without a label of one chip
++    count = countNames();
++    for (HwmonSensor &sensor : m_sensors) {
++        if (count.value(qMakePair(int(sensor.type), sensor.displayName)) < 2)
++            continue;
++        sensor.displayName = QStringLiteral("%1 #%2").arg(sensor.displayName).arg(sensor.index);
++    }
++}
++
++void HwmonSensors::scanGpus()
++{
++    // The AGX GPU of Apple silicon is a platform device with a DRM card.
++    // It is driven by "asahi", or by "aurora"/"drm_aurora" on Aurora kernels.
++    const QDir drmDir(m_sysRoot + QStringLiteral("/class/drm"));
++    QStringList cards = drmDir.entryList({QStringLiteral("card*")}, QDir::Dirs | QDir::NoDotAndDotDot);
++    std::sort(cards.begin(), cards.end(), [](const QString &a, const QString &b) {
++        return numberOf(a, 4) < numberOf(b, 4);
++    });
++
++    static const QRegularExpression cardName(QStringLiteral("^card\\d+$"));
++    for (const QString &card : std::as_const(cards)) {
++        // skip the connectors, "card1-eDP-1"
++        if (!cardName.match(card).hasMatch())
++            continue;
++
++        const QString devicePath = drmDir.filePath(card) + QStringLiteral("/device");
++        QByteArray uevent;
++        if (!readFile(devicePath + QStringLiteral("/uevent"), uevent))
++            continue;
++
++        QByteArray driver;
++        QByteArray compatible;
++        const QList<QByteArray> lines = uevent.split('\n');
++        for (const QByteArray &line : lines) {
++            if (line.startsWith("DRIVER="))
++                driver = line.mid(7).trimmed();
++            else if (line.startsWith("OF_COMPATIBLE_0="))
++                compatible = line.mid(16).trimmed();
++        }
++        if (driver != "asahi" && driver != "aurora" && driver != "drm_aurora")
++            continue;
++
++        AgxGpu gpu;
++        gpu.devicePath = devicePath;
++        gpu.name = agxNameFromCompatible(compatible);
++        m_gpus.append(gpu);
++    }
++}
++
++void HwmonSensors::refresh()
++{
++    static QElapsedTimer clock;
++    if (!clock.isValid())
++        clock.start();
++    refresh(clock.nsecsElapsed());
++}
++
++void HwmonSensors::refresh(qint64 nowNs)
++{
++    for (HwmonSensor &sensor : m_sensors) {
++        QByteArray data;
++        bool ok = false;
++        if (readFile(sensor.valuePath, data)) {
++            const qlonglong raw = data.trimmed().toLongLong(&ok);
++            if (ok)
++                sensor.value = double(raw) / scaleOf(sensor.type);
++        }
++        sensor.valid = ok;
++    }
++
++    for (AgxGpu &gpu : m_gpus) {
++        gpu.hasUsage = false;
++        gpu.hasFrequency = false;
++        gpu.hasPower = false;
++        gpu.hasMemoryUsed = false;
++        gpu.hasMemoryTotal = false;
++
++        QByteArray data;
++        if (readFile(gpu.devicePath + QStringLiteral("/agx_stats"), data)) {
++            const AgxStats stats = parseAgxStats(data);
++
++            if (stats.hasBusyNs) {
++                // share of the time since the last reading the GPU was busy
++                const qint64 elapsed = nowNs - gpu.lastStampNs;
++                if (gpu.hasLastBusy && elapsed > 0 && stats.busyNs >= gpu.lastBusyNs) {
++                    gpu.usage = std::clamp(100.0 * double(stats.busyNs - gpu.lastBusyNs) / double(elapsed), 0.0, 100.0);
++                    gpu.hasUsage = true;
++                }
++                gpu.lastBusyNs = stats.busyNs;
++                gpu.lastStampNs = nowNs;
++                gpu.hasLastBusy = true;
++            } else {
++                gpu.hasLastBusy = false;
++            }
++            if (!gpu.hasUsage && stats.utilValid && stats.hasUtilPercent) {
++                // the firmware's own figure, which covers a few frames only
++                gpu.usage = std::min(double(stats.utilPercent), 100.0);
++                gpu.hasUsage = true;
++            }
++
++            if (stats.hasFrequencyHz) {
++                gpu.frequencyMHz = double(stats.frequencyHz) / 1000000.0;
++                gpu.hasFrequency = true;
++            }
++            if (stats.hasPowerMw) {
++                gpu.powerWatts = double(stats.powerMw) / 1000.0;
++                gpu.hasPower = true;
++            }
++        } else {
++            gpu.hasLastBusy = false;
++        }
++
++        if (readFile(gpu.devicePath + QStringLiteral("/gpu_memory"), data)) {
++            const AgxMemory memory = parseAgxMemory(data);
++            gpu.hasMemoryUsed = memory.hasUsedBytes;
++            gpu.memoryUsed = memory.usedBytes;
++            gpu.hasMemoryTotal = memory.hasTotalBytes;
++            gpu.memoryTotal = memory.totalBytes;
++        }
++    }
++}
++
++bool HwmonSensors::isEmpty() const
++{
++    return m_sensors.isEmpty() && m_gpus.isEmpty();
++}
++
++const QList<HwmonSensor> &HwmonSensors::sensors() const
++{
++    return m_sensors;
++}
++
++QList<HwmonSensor> HwmonSensors::sensors(HwmonSensor::Type type) const
++{
++    QList<HwmonSensor> list;
++    for (const HwmonSensor &sensor : m_sensors) {
++        if (sensor.type == type)
++            list.append(sensor);
++    }
++    return list;
++}
++
++const QList<AgxGpu> &HwmonSensors::gpus() const
++{
++    return m_gpus;
++}
++
++bool HwmonSensors::cpuTemperature(double &celsius) const
++{
++    int bestRank = 0;
++    double highest = 0;
++    for (const HwmonSensor &sensor : m_sensors) {
++        if (!inTemperatureRange(sensor))
++            continue;
++        const int rank = cpuSensorRank(sensor);
++        if (rank == 0)
++            continue;
++        if (bestRank == 0 || rank < bestRank) {
++            bestRank = rank;
++            highest = sensor.value;
++        } else if (rank == bestRank) {
++            highest = std::max(highest, sensor.value);
++        }
++    }
++    if (bestRank == 0)
++        return false;
++    celsius = highest;
++    return true;
++}
++
++bool HwmonSensors::gpuTemperature(double &celsius) const
++{
++    bool found = false;
++    double highest = 0;
++    for (const HwmonSensor &sensor : m_sensors) {
++        if (!inTemperatureRange(sensor) || !isGpuSensor(sensor))
++            continue;
++        highest = found ? std::max(highest, sensor.value) : sensor.value;
++        found = true;
++    }
++    if (found)
++        celsius = highest;
++    return found;
++}
++
++QString HwmonSensors::formatTemperature(double celsius)
++{
++    return QStringLiteral("%1 °C").arg(celsius, 0, 'f', 1);
++}
++
++QString HwmonSensors::formatValue(const HwmonSensor &sensor)
++{
++    if (!sensor.valid)
++        return QStringLiteral("-");
++
++    switch (sensor.type) {
++    case HwmonSensor::Temperature:
++        return formatTemperature(sensor.value);
++    case HwmonSensor::Fan:
++        return QStringLiteral("%1 RPM").arg(sensor.value, 0, 'f', 0);
++    case HwmonSensor::Power:
++        return QStringLiteral("%1 W").arg(sensor.value, 0, 'f', 2);
++    case HwmonSensor::Voltage:
++        return QStringLiteral("%1 V").arg(sensor.value, 0, 'f', 2);
++    case HwmonSensor::Current:
++        return QStringLiteral("%1 A").arg(sensor.value, 0, 'f', 2);
++    }
++    return QStringLiteral("-");
++}
++
++AgxStats HwmonSensors::parseAgxStats(const QByteArray &data)
++{
++    const auto values = parseKeyValueLines(data);
++    AgxStats stats;
++    quint64 number = 0;
++
++    stats.hasBusyNs = numberOfKey(values, "busy_ns", stats.busyNs);
++    stats.utilValid = values.value("utilisation_status") == "valid";
++
++    // the whole device when the firmware reports it, else its busier half
++    if (numberOfKey(values, "util_device_percent", number)) {
++        stats.hasUtilPercent = true;
++        stats.utilPercent = uint(number);
++    } else {
++        quint64 renderer = 0;
++        quint64 tiler = 0;
++        const bool hasRenderer = numberOfKey(values, "util_renderer_percent", renderer);
++        const bool hasTiler = numberOfKey(values, "util_tiler_percent", tiler);
++        if (hasRenderer || hasTiler) {
++            stats.hasUtilPercent = true;
++            stats.utilPercent = uint(std::max(renderer, tiler));
++        }
++    }
++
++    stats.hasFrequencyHz = numberOfKey(values, "achieved_frequency_hz", stats.frequencyHz)
++                           || numberOfKey(values, "requested_frequency_hz", stats.frequencyHz);
++
++    if (numberOfKey(values, "power_mw", number)) {
++        stats.hasPowerMw = true;
++        stats.powerMw = uint(number);
++    }
++
++    return stats;
++}
++
++AgxMemory HwmonSensors::parseAgxMemory(const QByteArray &data)
++{
++    const auto values = parseKeyValueLines(data);
++    AgxMemory memory;
++
++    quint64 user = 0;
++    quint64 kernel = 0;
++    const bool hasUser = numberOfKey(values, "user_resident", user);
++    const bool hasKernel = numberOfKey(values, "kernel_resident", kernel);
++    if (hasUser || hasKernel) {
++        memory.hasUsedBytes = true;
++        memory.usedBytes = user + kernel;
++    }
++
++    // the first limit that is set
++    for (const char *key : {"held_limit", "limit", "unreclaimable_limit"}) {
++        quint64 limit = 0;
++        if (numberOfKey(values, key, limit) && limit > 0) {
++            memory.hasTotalBytes = true;
++            memory.totalBytes = limit;
++            break;
++        }
++    }
++
++    return memory;
++}
++
++QString HwmonSensors::agxNameFromCompatible(const QByteArray &compatible)
++{
++    static const struct {
++        const char *compatible;
++        const char *name;
++    } kNames[] = {
++        {"apple,agx-t8103", "Apple M1 GPU"},
++        {"apple,agx-t6000", "Apple M1 Pro GPU"},
++        {"apple,agx-t6001", "Apple M1 Max GPU"},
++        {"apple,agx-t6002", "Apple M1 Ultra GPU"},
++        {"apple,agx-t8112", "Apple M2 GPU"},
++        {"apple,agx-t6020", "Apple M2 Pro GPU"},
++        {"apple,agx-t6021", "Apple M2 Max GPU"},
++        {"apple,agx-t6022", "Apple M2 Ultra GPU"},
++        {"apple,agx-t8122", "Apple M3 GPU"},
++        {"apple,agx-t6030", "Apple M3 Pro GPU"},
++        {"apple,agx-t6031", "Apple M3 Max GPU"},
++        {"apple,agx-t6034", "Apple M3 Max GPU"},
++        {"apple,agx-t8132", "Apple M4 GPU"},
++        {"apple,agx-t6040", "Apple M4 Pro GPU"},
++        {"apple,agx-t6041", "Apple M4 Max GPU"},
++        {"apple,agx-t8140", "Apple A18 Pro GPU"},
++        {"apple,agx-t8150", "Apple M5 GPU"},
++        {"apple,agx-t6050", "Apple M5 Pro GPU"},
++        {"apple,agx-t6051", "Apple M5 Max GPU"},
++    };
++
++    for (const auto &entry : kNames) {
++        if (compatible == entry.compatible)
++            return QString::fromLatin1(entry.name);
++    }
++    return QStringLiteral("Apple AGX GPU");
++}
++
++} // namespace system
++} // namespace core
+diff --git a/deepin-system-monitor-main/system/hwmon_sensors.h b/deepin-system-monitor-main/system/hwmon_sensors.h
+new file mode 100644
+index 0000000..81a2bcf
+--- /dev/null
++++ b/deepin-system-monitor-main/system/hwmon_sensors.h
+@@ -0,0 +1,133 @@
++// SPDX-FileCopyrightText: 2026 aurora-silicon-dde contributors
++//
++// SPDX-License-Identifier: GPL-3.0-or-later
++
++#ifndef HWMON_SENSORS_H
++#define HWMON_SENSORS_H
++
++#include <QByteArray>
++#include <QList>
++#include <QString>
++
++namespace core {
++namespace system {
++
++/**
++ * @brief One channel of a hwmon chip (Documentation/hwmon/sysfs-interface.rst)
++ */
++struct HwmonSensor {
++    enum Type {
++        Temperature, // tempN_input, millidegree Celsius
++        Fan,         // fanN_input, RPM
++        Power,       // powerN_input or powerN_average, microwatt
++        Voltage,     // inN_input, millivolt
++        Current      // currN_input, milliampere
++    };
++
++    Type type {Temperature};
++    int index {0};       // N of the channel
++    QString chip;        // content of hwmonX/name
++    QString device;      // name of the device the chip belongs to
++    QString label;       // content of the _label file, may be empty
++    QString displayName; // unique within the sensors of the same type
++    QString valuePath;
++    double value {0};    // degree Celsius, RPM, watt, volt, ampere
++    bool valid {false};  // false when the last read failed
++};
++
++/**
++ * @brief Counters of the agx_stats file of the Apple AGX GPU driver
++ */
++struct AgxStats {
++    bool hasBusyNs {false};
++    quint64 busyNs {0};
++    bool utilValid {false};
++    bool hasUtilPercent {false};
++    uint utilPercent {0};
++    bool hasFrequencyHz {false};
++    quint64 frequencyHz {0};
++    bool hasPowerMw {false};
++    uint powerMw {0};
++};
++
++/**
++ * @brief Counters of the gpu_memory file of the Apple AGX GPU driver
++ */
++struct AgxMemory {
++    bool hasUsedBytes {false};
++    quint64 usedBytes {0};
++    bool hasTotalBytes {false};
++    quint64 totalBytes {0};
++};
++
++/**
++ * @brief State of an Apple AGX GPU
++ */
++struct AgxGpu {
++    QString devicePath;
++    QString name;
++    bool hasUsage {false};
++    double usage {0}; // percent
++    bool hasFrequency {false};
++    double frequencyMHz {0};
++    bool hasPower {false};
++    double powerWatts {0};
++    bool hasMemoryUsed {false};
++    quint64 memoryUsed {0}; // bytes
++    bool hasMemoryTotal {false};
++    quint64 memoryTotal {0}; // bytes
++
++    // busy time accounting between two refreshes
++    bool hasLastBusy {false};
++    quint64 lastBusyNs {0};
++    qint64 lastStampNs {0};
++};
++
++/**
++ * @brief Hardware sensors read from sysfs
++ *
++ * scan() looks for the hwmon chips and the GPU once, refresh() reads the
++ * current values. The sysfs root can be replaced for testing.
++ */
++class HwmonSensors
++{
++public:
++    explicit HwmonSensors(const QString &sysRoot = QStringLiteral("/sys"));
++
++    void scan();
++    void refresh();
++    // nowNs: monotonic time of the reading, in nanoseconds
++    void refresh(qint64 nowNs);
++
++    bool isEmpty() const;
++    const QList<HwmonSensor> &sensors() const;
++    QList<HwmonSensor> sensors(HwmonSensor::Type type) const;
++    const QList<AgxGpu> &gpus() const;
++
++    // highest temperature of the sensors that belong to the CPU
++    bool cpuTemperature(double &celsius) const;
++    // highest temperature of the sensors that belong to the GPU
++    bool gpuTemperature(double &celsius) const;
++
++    static QString formatValue(const HwmonSensor &sensor);
++    static QString formatTemperature(double celsius);
++
++    static AgxStats parseAgxStats(const QByteArray &data);
++    static AgxMemory parseAgxMemory(const QByteArray &data);
++    static QString agxNameFromCompatible(const QByteArray &compatible);
++
++private:
++    void scanChips();
++    void scanGpus();
++    void buildDisplayNames();
++
++private:
++    QString m_sysRoot;
++    QList<HwmonSensor> m_sensors;
++    QList<AgxGpu> m_gpus;
++};
++
++} // namespace system
++} // namespace core
++
++#endif // HWMON_SENSORS_H
+diff --git a/tests/CMakeLists.txt b/tests/CMakeLists.txt
+index 7eb8673..e5a0250 100644
+--- a/tests/CMakeLists.txt
++++ b/tests/CMakeLists.txt
+@@ -257,6 +257,7 @@ set(HPP_GUI
+     ${CMAKE_HOME_DIRECTORY}/${PROJECT_NAME}-main/gui/accounts_widget.h
+     ${CMAKE_HOME_DIRECTORY}/${PROJECT_NAME}-main/gui/onlineicon.h
+     ${CMAKE_HOME_DIRECTORY}/${PROJECT_NAME}-main/gui/user_list_view.h
++    ${CMAKE_HOME_DIRECTORY}/${PROJECT_NAME}-main/gui/sensor_detail_view_widget.h
+ )
+ set(CPP_GUI
+     ${CMAKE_HOME_DIRECTORY}/${PROJECT_NAME}-main/gui/base/base_detail_item_delegate.cpp
+@@ -302,6 +303,7 @@ set(CPP_GUI
+     ${CMAKE_HOME_DIRECTORY}/${PROJECT_NAME}-main/gui/accounts_widget.cpp
+     ${CMAKE_HOME_DIRECTORY}/${PROJECT_NAME}-main/gui/onlineicon.cpp
+     ${CMAKE_HOME_DIRECTORY}/${PROJECT_NAME}-main/gui/user_list_view.cpp
++    ${CMAKE_HOME_DIRECTORY}/${PROJECT_NAME}-main/gui/sensor_detail_view_widget.cpp
+     ${CMAKE_HOME_DIRECTORY}/${PROJECT_NAME}-main/gui/dialog/settingsdialog.cpp
+ )
+ 
+@@ -396,6 +398,7 @@ set(HPP_SYSTEM
+     ${CMAKE_HOME_DIRECTORY}/${PROJECT_NAME}-main/system/wireless.h
+     ${CMAKE_HOME_DIRECTORY}/${PROJECT_NAME}-main/system/diskio_info.h
+     ${CMAKE_HOME_DIRECTORY}/${PROJECT_NAME}-main/system/net_info.h
++    ${CMAKE_HOME_DIRECTORY}/${PROJECT_NAME}-main/system/hwmon_sensors.h
+ )
+ 
+ set(CPP_SYSTEM
+@@ -425,6 +428,7 @@ set(CPP_SYSTEM
+     ${CMAKE_HOME_DIRECTORY}/${PROJECT_NAME}-main/system/wireless.cpp
+     ${CMAKE_HOME_DIRECTORY}/${PROJECT_NAME}-main/system/diskio_info.cpp
+     ${CMAKE_HOME_DIRECTORY}/${PROJECT_NAME}-main/system/net_info.cpp
++    ${CMAKE_HOME_DIRECTORY}/${PROJECT_NAME}-main/system/hwmon_sensors.cpp
+ )
+ 
+ set(HPP_WM
+@@ -688,6 +692,9 @@ list(APPEND UT_CPP
+ # 该 TU 针对 Qt6 编写（stub.h 打桩 QFile/QTextStream/SysInfo），随本次安全修复一并编入。
+ list(APPEND UT_CPP
+     ${CMAKE_CURRENT_LIST_DIR}/deepin-system-monitor-main/system/ut_block_device.cpp)
++
++list(APPEND UT_CPP
++    ${CMAKE_CURRENT_LIST_DIR}/deepin-system-monitor-main/system/ut_hwmon_sensors.cpp)
+ # --- end APPENDED block ------------------------------------------------------
+ 
+ # --- APPENDED (remove-dmidecode refactor task, no existing lines changed) ----
+diff --git a/tests/deepin-system-monitor-main/system/ut_hwmon_sensors.cpp b/tests/deepin-system-monitor-main/system/ut_hwmon_sensors.cpp
+new file mode 100644
+index 0000000..2e46156
+--- /dev/null
++++ b/tests/deepin-system-monitor-main/system/ut_hwmon_sensors.cpp
+@@ -0,0 +1,723 @@
++// SPDX-FileCopyrightText: 2026 aurora-silicon-dde contributors
++//
++// SPDX-License-Identifier: GPL-3.0-or-later
++
++// Unit tests for core::system::HwmonSensors
++// (deepin-system-monitor-main/system/hwmon_sensors.cpp).
++// The sensors are read from a copy of sysfs written to a temporary directory.
++
++#include <gtest/gtest.h>
++
++#include <QDir>
++#include <QFile>
++#include <QFileInfo>
++#include <QTemporaryDir>
++
++#include "system/hwmon_sensors.h"
++
++using namespace core::system;
++
++namespace {
++
++struct SysEntry {
++    const char *path;
++    const char *content; // of a file
++    const char *device;  // or name of the device a "device" link points to
++};
++
++// /sys/class/hwmon of a MacBook Pro (16-inch, M1 Max, 2021), Linux 7.3
++const SysEntry kMacBookProM1Max[] = {
++    {"class/hwmon/hwmon0/device", nullptr, "nvme0"},
++    {"class/hwmon/hwmon0/name", "nvme", nullptr},
++    {"class/hwmon/hwmon0/temp1_input", "38850", nullptr},
++    {"class/hwmon/hwmon0/temp1_label", "Composite", nullptr},
++    {"class/hwmon/hwmon1/device", nullptr, "macsmc-battery"},
++    {"class/hwmon/hwmon1/name", "macsmc_battery", nullptr},
++    {"class/hwmon/hwmon1/curr1_input", "0", nullptr},
++    {"class/hwmon/hwmon1/in0_input", "12478", nullptr},
++    {"class/hwmon/hwmon1/power1_input", "0", nullptr},
++    {"class/hwmon/hwmon1/temp1_input", "36900", nullptr},
++    {"class/hwmon/hwmon1/temp1_label", "temp", nullptr},
++    {"class/hwmon/hwmon2/device", nullptr, "macsmc-ac"},
++    {"class/hwmon/hwmon2/name", "macsmc_ac", nullptr},
++    {"class/hwmon/hwmon2/power1_input", "59228530", nullptr},
++    {"class/hwmon/hwmon3/device", nullptr, "macsmc-hwmon"},
++    {"class/hwmon/hwmon3/name", "macsmc_hwmon", nullptr},
++    {"class/hwmon/hwmon3/curr1_input", "2958", nullptr},
++    {"class/hwmon/hwmon3/curr1_label", "AC Input Current", nullptr},
++    {"class/hwmon/hwmon3/fan1_input", "3422", nullptr},
++    {"class/hwmon/hwmon3/fan1_label", "Fan 1", nullptr},
++    {"class/hwmon/hwmon3/fan2_input", "3718", nullptr},
++    {"class/hwmon/hwmon3/fan2_label", "Fan 2", nullptr},
++    {"class/hwmon/hwmon3/in0_input", "20020", nullptr},
++    {"class/hwmon/hwmon3/in0_label", "Charger Input Voltage", nullptr},
++    {"class/hwmon/hwmon3/in1_input", "12477", nullptr},
++    {"class/hwmon/hwmon3/in1_label", "Battery Voltage", nullptr},
++    {"class/hwmon/hwmon3/power1_input", "59304653", nullptr},
++    {"class/hwmon/hwmon3/power1_label", "Total System Power", nullptr},
++    {"class/hwmon/hwmon3/power2_input", "59228530", nullptr},
++    {"class/hwmon/hwmon3/power2_label", "AC Input Power", nullptr},
++    {"class/hwmon/hwmon3/power3_input", "15320283", nullptr},
++    {"class/hwmon/hwmon3/power3_label", "3.8 V Rail Power", nullptr},
++    {"class/hwmon/hwmon3/power4_input", "38718814", nullptr},
++    {"class/hwmon/hwmon3/power4_label", "Heatpipe Power", nullptr},
++    {"class/hwmon/hwmon3/temp1_input", "40835", nullptr},
++    {"class/hwmon/hwmon3/temp1_label", "NAND Flash Temperature", nullptr},
++    {"class/hwmon/hwmon3/temp2_input", "36899", nullptr},
++    {"class/hwmon/hwmon3/temp2_label", "Battery Hotspot", nullptr},
++    {"class/hwmon/hwmon3/temp3_input", "54685", nullptr},
++    {"class/hwmon/hwmon3/temp3_label", "Charge Regulator Temp", nullptr},
++    {"class/hwmon/hwmon3/temp4_input", "55163", nullptr},
++    {"class/hwmon/hwmon3/temp4_label", "WiFi/BT Module Temp", nullptr},
++    {"class/hwmon/hwmon3/temp5_input", "60383", nullptr},
++    {"class/hwmon/hwmon3/temp5_label", "GPU Tg04", nullptr},
++    {"class/hwmon/hwmon3/temp6_input", "69583", nullptr},
++    {"class/hwmon/hwmon3/temp6_label", "GPU Tg05", nullptr},
++    {"class/hwmon/hwmon3/temp7_input", "60522", nullptr},
++    {"class/hwmon/hwmon3/temp7_label", "GPU Tg0C", nullptr},
++    {"class/hwmon/hwmon3/temp8_input", "69722", nullptr},
++    {"class/hwmon/hwmon3/temp8_label", "GPU Tg0D", nullptr},
++    {"class/hwmon/hwmon3/temp9_input", "95504", nullptr},
++    {"class/hwmon/hwmon3/temp9_label", "SoC Die Temperature", nullptr},
++    {"class/hwmon/hwmon3/temp10_input", "69188", nullptr},
++    {"class/hwmon/hwmon3/temp10_label", "E-cluster Te00", nullptr},
++    {"class/hwmon/hwmon3/temp11_input", "82546", nullptr},
++    {"class/hwmon/hwmon3/temp11_label", "E-cluster Te01", nullptr},
++    {"class/hwmon/hwmon3/temp12_input", "88245", nullptr},
++    {"class/hwmon/hwmon3/temp12_label", "E-cluster Te02", nullptr},
++    {"class/hwmon/hwmon3/temp13_input", "74801", nullptr},
++    {"class/hwmon/hwmon3/temp13_label", "P0-cluster Tp00", nullptr},
++    {"class/hwmon/hwmon3/temp14_input", "83797", nullptr},
++    {"class/hwmon/hwmon3/temp14_label", "P0-cluster Tp01", nullptr},
++    {"class/hwmon/hwmon3/temp15_input", "90201", nullptr},
++    {"class/hwmon/hwmon3/temp15_label", "P0-cluster Tp02", nullptr},
++    {"class/hwmon/hwmon3/temp16_input", "77303", nullptr},
++    {"class/hwmon/hwmon3/temp16_label", "P0-cluster Tp04", nullptr},
++    {"class/hwmon/hwmon3/temp17_input", "86280", nullptr},
++    {"class/hwmon/hwmon3/temp17_label", "P0-cluster Tp05", nullptr},
++    {"class/hwmon/hwmon3/temp18_input", "91760", nullptr},
++    {"class/hwmon/hwmon3/temp18_label", "P0-cluster Tp06", nullptr},
++    {"class/hwmon/hwmon3/temp19_input", "72089", nullptr},
++    {"class/hwmon/hwmon3/temp19_label", "P0-cluster Tp08", nullptr},
++    {"class/hwmon/hwmon3/temp20_input", "81067", nullptr},
++    {"class/hwmon/hwmon3/temp20_label", "P0-cluster Tp09", nullptr},
++    {"class/hwmon/hwmon3/temp21_input", "85235", nullptr},
++    {"class/hwmon/hwmon3/temp21_label", "P0-cluster Tp0A", nullptr},
++    {"class/hwmon/hwmon3/temp22_input", "78357", nullptr},
++    {"class/hwmon/hwmon3/temp22_label", "P0-cluster Tp0C", nullptr},
++    {"class/hwmon/hwmon3/temp23_input", "87507", nullptr},
++    {"class/hwmon/hwmon3/temp23_label", "P0-cluster Tp0D", nullptr},
++    {"class/hwmon/hwmon3/temp24_input", "93013", nullptr},
++    {"class/hwmon/hwmon3/temp24_label", "P0-cluster Tp0E", nullptr},
++    {"class/hwmon/hwmon3/temp25_input", "81036", nullptr},
++    {"class/hwmon/hwmon3/temp25_label", "P0-cluster Tp0G", nullptr},
++    {"class/hwmon/hwmon3/temp26_input", "90138", nullptr},
++    {"class/hwmon/hwmon3/temp26_label", "P0-cluster Tp0H", nullptr},
++    {"class/hwmon/hwmon3/temp27_input", "95504", nullptr},
++    {"class/hwmon/hwmon3/temp27_label", "P0-cluster Tp0I", nullptr},
++    {"class/hwmon/hwmon3/temp28_input", "75983", nullptr},
++    {"class/hwmon/hwmon3/temp28_label", "P1-cluster Tp0K", nullptr},
++    {"class/hwmon/hwmon3/temp29_input", "84824", nullptr},
++    {"class/hwmon/hwmon3/temp29_label", "P1-cluster Tp0L", nullptr},
++    {"class/hwmon/hwmon3/temp30_input", "90684", nullptr},
++    {"class/hwmon/hwmon3/temp30_label", "P1-cluster Tp0M", nullptr},
++    {"class/hwmon/hwmon3/temp31_input", "76585", nullptr},
++    {"class/hwmon/hwmon3/temp31_label", "P1-cluster Tp0O", nullptr},
++    {"class/hwmon/hwmon3/temp32_input", "85480", nullptr},
++    {"class/hwmon/hwmon3/temp32_label", "P1-cluster Tp0P", nullptr},
++    {"class/hwmon/hwmon3/temp33_input", "90566", nullptr},
++    {"class/hwmon/hwmon3/temp33_label", "P1-cluster Tp0Q", nullptr},
++    {"class/hwmon/hwmon3/temp34_input", "73096", nullptr},
++    {"class/hwmon/hwmon3/temp34_label", "P1-cluster Tp0S", nullptr},
++    {"class/hwmon/hwmon3/temp35_input", "82157", nullptr},
++    {"class/hwmon/hwmon3/temp35_label", "P1-cluster Tp0T", nullptr},
++    {"class/hwmon/hwmon3/temp36_input", "85456", nullptr},
++    {"class/hwmon/hwmon3/temp36_label", "P1-cluster Tp0U", nullptr},
++    {"class/hwmon/hwmon3/temp37_input", "80723", nullptr},
++    {"class/hwmon/hwmon3/temp37_label", "P1-cluster Tp0W", nullptr},
++    {"class/hwmon/hwmon3/temp38_input", "89654", nullptr},
++    {"class/hwmon/hwmon3/temp38_label", "P1-cluster Tp0X", nullptr},
++    {"class/hwmon/hwmon3/temp39_input", "95091", nullptr},
++    {"class/hwmon/hwmon3/temp39_label", "P1-cluster Tp0Y", nullptr},
++    {"class/hwmon/hwmon3/temp40_input", "80193", nullptr},
++    {"class/hwmon/hwmon3/temp40_label", "P1-cluster Tp0a", nullptr},
++    {"class/hwmon/hwmon3/temp41_input", "89182", nullptr},
++    {"class/hwmon/hwmon3/temp41_label", "P1-cluster Tp0b", nullptr},
++    {"class/hwmon/hwmon3/temp42_input", "94991", nullptr},
++    {"class/hwmon/hwmon3/temp42_label", "P1-cluster Tp0c", nullptr},
++    {"class/hwmon/hwmon3/temp43_input", "59525", nullptr},
++    {"class/hwmon/hwmon3/temp43_label", "GPU Tg0K", nullptr},
++    {"class/hwmon/hwmon3/temp44_input", "68725", nullptr},
++    {"class/hwmon/hwmon3/temp44_label", "GPU Tg0L", nullptr},
++    {"class/hwmon/hwmon3/temp45_input", "60600", nullptr},
++    {"class/hwmon/hwmon3/temp45_label", "GPU Tg0S", nullptr},
++    {"class/hwmon/hwmon3/temp46_input", "69800", nullptr},
++    {"class/hwmon/hwmon3/temp46_label", "GPU Tg0T", nullptr},
++    {"class/hwmon/hwmon4/device", nullptr, "tps6598x-source-psy-0-003a"},
++    {"class/hwmon/hwmon4/name", "tps6598x_source_psy_0_003a", nullptr},
++    {"class/hwmon/hwmon4/curr1_input", "4690", nullptr},
++    {"class/hwmon/hwmon4/in0_input", "20000", nullptr},
++    {"class/hwmon/hwmon5/device", nullptr, "tps6598x-source-psy-0-003f"},
++    {"class/hwmon/hwmon5/name", "tps6598x_source_psy_0_003f", nullptr},
++    {"class/hwmon/hwmon5/curr1_input", "2400", nullptr},
++    {"class/hwmon/hwmon5/in0_input", "5000", nullptr},
++    {"class/hwmon/hwmon6/device", nullptr, "tps6598x-source-psy-0-0038"},
++    {"class/hwmon/hwmon6/name", "tps6598x_source_psy_0_0038", nullptr},
++    {"class/hwmon/hwmon6/curr1_input", "1500", nullptr},
++    {"class/hwmon/hwmon6/in0_input", "5000", nullptr},
++    {"class/hwmon/hwmon7/device", nullptr, "tps6598x-source-psy-0-003b"},
++    {"class/hwmon/hwmon7/name", "tps6598x_source_psy_0_003b", nullptr},
++    {"class/hwmon/hwmon7/curr1_input", "500", nullptr},
++    {"class/hwmon/hwmon7/in0_input", "5000", nullptr},
++    {"class/hwmon/hwmon8/device", nullptr, "1-003a"},
++    {"class/hwmon/hwmon8/name", "tas2764", nullptr},
++    {"class/hwmon/hwmon8/temp1_input", "39000", nullptr},
++    {"class/hwmon/hwmon9/device", nullptr, "1-0038"},
++    {"class/hwmon/hwmon9/name", "tas2764", nullptr},
++    {"class/hwmon/hwmon9/temp1_input", "40000", nullptr},
++    {"class/hwmon/hwmon10/device", nullptr, "1-0039"},
++    {"class/hwmon/hwmon10/name", "tas2764", nullptr},
++    {"class/hwmon/hwmon10/temp1_input", "41000", nullptr},
++    {"class/hwmon/hwmon11/device", nullptr, "3-003d"},
++    {"class/hwmon/hwmon11/name", "tas2764", nullptr},
++    {"class/hwmon/hwmon11/temp1_input", "38000", nullptr},
++    {"class/hwmon/hwmon12/device", nullptr, "3-003b"},
++    {"class/hwmon/hwmon12/name", "tas2764", nullptr},
++    {"class/hwmon/hwmon12/temp1_input", "37000", nullptr},
++    {"class/hwmon/hwmon13/device", nullptr, "3-003c"},
++    {"class/hwmon/hwmon13/name", "tas2764", nullptr},
++    {"class/hwmon/hwmon13/temp1_input", "40000", nullptr},
++    {"class/hwmon/hwmon14/device", nullptr, "hidpp_battery_0"},
++    {"class/hwmon/hwmon14/name", "hidpp_battery_0", nullptr},
++    {"class/drm/card0/device/uevent",
++     "DRIVER=aurora\n"
++     "OF_NAME=gpu\n"
++     "OF_FULLNAME=/soc/gpu@406400000\n"
++     "OF_COMPATIBLE_0=apple,agx-t6001\n"
++     "OF_COMPATIBLE_1=apple,agx-g13c\n"
++     "OF_COMPATIBLE_2=apple,agx-g13s\n"
++     "OF_COMPATIBLE_N=3\n"
++     "MODALIAS=of:NgpuT(null)Capple,agx-t6001Capple,agx-g13cCapple,agx-g13s\n",
++     nullptr},
++    {"class/drm/card1/device/uevent",
++     "DRIVER=apple-drm\n"
++     "OF_NAME=display-subsystem\n"
++     "OF_FULLNAME=/soc/display-subsystem\n"
++     "OF_COMPATIBLE_0=apple,display-subsystem\n"
++     "OF_COMPATIBLE_N=1\n"
++     "OF_ALIAS_0=disp0\n"
++     "MODALIAS=of:Ndisplay-subsystemT(null)Capple,display-subsystem\n",
++     nullptr},
++    // a connector of the display controller, not a card
++    {"class/drm/card1-eDP-1/device/uevent", "DRIVER=aurora\nOF_COMPATIBLE_0=apple,agx-t6001\n", nullptr},
++};
++
++// agx_stats of a GPU whose firmware reports its utilisation
++const char kAgxStatsQualified[] =
++        "utilisation_status valid\n"
++        "util_tiler_percent 2\n"
++        "util_renderer_percent 86\n"
++        "util_device_percent 86\n"
++        "pstate_status valid\n"
++        "pstate 10\n"
++        "requested_frequency_hz unsupported\n"
++        "achieved_frequency_hz 1470000000\n"
++        "busy_ns 1036248285\n"
++        "power_mw unsupported\n"
++        "temperature_raw unsupported\n";
++
++// agx_stats of a GPU that only counts its busy time
++const char kAgxStatsLegacy[] =
++        "busy_ns 5500000000\n"
++        "jobs 1234\n"
++        "pstate 7\n"
++        "power_mw 4250\n"
++        "temperature_raw 4250\n"
++        "temperature_scale 100\n"
++        "requested_frequency_hz 1278000000\n";
++
++const char kAgxMemory[] =
++        "user_committed 106385552\n"
++        "user_resident 99388944\n"
++        "kernel_resident 116015104\n"
++        "limit 0\n"
++        "held_limit 3918610432\n"
++        "unreclaimable_limit 5250937978\n";
++
++class UT_HwmonSensors : public ::testing::Test
++{
++protected:
++    void SetUp() override
++    {
++        ASSERT_TRUE(m_dir.isValid());
++    }
++
++    QString root() const
++    {
++        return m_dir.path();
++    }
++
++    void write(const QString &path, const QByteArray &content)
++    {
++        const QString full = root() + '/' + path;
++        ASSERT_TRUE(QDir().mkpath(QFileInfo(full).path()));
++        QFile file(full);
++        ASSERT_TRUE(file.open(QIODevice::WriteOnly | QIODevice::Truncate));
++        file.write(content);
++    }
++
++    template<size_t N>
++    void install(const SysEntry (&entries)[N])
++    {
++        for (const SysEntry &entry : entries) {
++            if (entry.device) {
++                const QString target = root() + "/devices/" + entry.device;
++                const QString link = root() + '/' + entry.path;
++                ASSERT_TRUE(QDir().mkpath(target));
++                ASSERT_TRUE(QDir().mkpath(QFileInfo(link).path()));
++                ASSERT_TRUE(QFile::link(target, link));
++            } else {
++                write(entry.path, QByteArray(entry.content) + '\n');
++            }
++        }
++    }
++
++    void writeChip(int number, const QByteArray &name)
++    {
++        write(QStringLiteral("class/hwmon/hwmon%1/name").arg(number), name + '\n');
++    }
++
++    void writeChannel(int number, const QByteArray &channel, const QByteArray &input, const QByteArray &label = QByteArray())
++    {
++        const QString base = QStringLiteral("class/hwmon/hwmon%1/").arg(number) + QString::fromLatin1(channel);
++        write(base + "_input", input + '\n');
++        if (!label.isEmpty())
++            write(base + "_label", label + '\n');
++    }
++
++    static const HwmonSensor *find(const HwmonSensors &sensors, HwmonSensor::Type type, const QString &displayName)
++    {
++        for (const HwmonSensor &sensor : sensors.sensors()) {
++            if (sensor.type == type && sensor.displayName == displayName)
++                return &sensor;
++        }
++        return nullptr;
++    }
++
++    QTemporaryDir m_dir;
++};
++
++TEST_F(UT_HwmonSensors, noSysfs)
++{
++    HwmonSensors sensors(root() + "/missing");
++    sensors.scan();
++    sensors.refresh();
++
++    double celsius = 0;
++    EXPECT_TRUE(sensors.isEmpty());
++    EXPECT_FALSE(sensors.cpuTemperature(celsius));
++    EXPECT_FALSE(sensors.gpuTemperature(celsius));
++}
++
++TEST_F(UT_HwmonSensors, appleSiliconChannels)
++{
++    install(kMacBookProM1Max);
++    HwmonSensors sensors(root());
++    sensors.scan();
++    sensors.refresh();
++
++    EXPECT_EQ(sensors.sensors(HwmonSensor::Temperature).size(), 54);
++    EXPECT_EQ(sensors.sensors(HwmonSensor::Fan).size(), 2);
++    EXPECT_EQ(sensors.sensors(HwmonSensor::Power).size(), 6);
++    EXPECT_EQ(sensors.sensors(HwmonSensor::Voltage).size(), 7);
++    EXPECT_EQ(sensors.sensors(HwmonSensor::Current).size(), 6);
++
++    for (const HwmonSensor &sensor : sensors.sensors())
++        EXPECT_TRUE(sensor.valid) << qPrintable(sensor.valuePath);
++
++    // chips in the order of their number, not of their name
++    EXPECT_EQ(sensors.sensors().first().chip, QStringLiteral("nvme"));
++    EXPECT_EQ(sensors.sensors().last().chip, QStringLiteral("tas2764"));
++
++    const HwmonSensor *die = find(sensors, HwmonSensor::Temperature, "SoC Die Temperature");
++    ASSERT_NE(die, nullptr);
++    EXPECT_EQ(die->chip, QStringLiteral("macsmc_hwmon"));
++    EXPECT_EQ(die->index, 9);
++    EXPECT_DOUBLE_EQ(die->value, 95.504);
++    EXPECT_EQ(HwmonSensors::formatValue(*die), QStringLiteral("95.5 °C"));
++
++    const HwmonSensor *fan = find(sensors, HwmonSensor::Fan, "Fan 1");
++    ASSERT_NE(fan, nullptr);
++    EXPECT_DOUBLE_EQ(fan->value, 3422.0);
++    EXPECT_EQ(HwmonSensors::formatValue(*fan), QStringLiteral("3422 RPM"));
++
++    const HwmonSensor *power = find(sensors, HwmonSensor::Power, "Total System Power");
++    ASSERT_NE(power, nullptr);
++    EXPECT_DOUBLE_EQ(power->value, 59.304653);
++    EXPECT_EQ(HwmonSensors::formatValue(*power), QStringLiteral("59.30 W"));
++
++    const HwmonSensor *voltage = find(sensors, HwmonSensor::Voltage, "Battery Voltage");
++    ASSERT_NE(voltage, nullptr);
++    EXPECT_EQ(HwmonSensors::formatValue(*voltage).right(2), QStringLiteral(" V"));
++
++    const HwmonSensor *current = find(sensors, HwmonSensor::Current, "macsmc_hwmon AC Input Current");
++    ASSERT_NE(current, nullptr);
++    EXPECT_EQ(HwmonSensors::formatValue(*current).right(2), QStringLiteral(" A"));
++}
++
++TEST_F(UT_HwmonSensors, appleSiliconDisplayNames)
++{
++    install(kMacBookProM1Max);
++    HwmonSensors sensors(root());
++    sensors.scan();
++
++    // labelled channels
++    EXPECT_NE(find(sensors, HwmonSensor::Temperature, "NAND Flash Temperature"), nullptr);
++    // the only labelled channel of its chip
++    EXPECT_NE(find(sensors, HwmonSensor::Temperature, "nvme Composite"), nullptr);
++    EXPECT_NE(find(sensors, HwmonSensor::Current, "macsmc_hwmon AC Input Current"), nullptr);
++    // a label that only repeats the kind of the channel
++    EXPECT_NE(find(sensors, HwmonSensor::Temperature, "macsmc_battery"), nullptr);
++    // six amplifiers without labels, told apart by their device
++    EXPECT_NE(find(sensors, HwmonSensor::Temperature, "tas2764 (1-0038)"), nullptr);
++    EXPECT_NE(find(sensors, HwmonSensor::Temperature, "tas2764 (3-003d)"), nullptr);
++    // the same chip name as a temperature and as a power sensor is no clash
++    EXPECT_NE(find(sensors, HwmonSensor::Power, "macsmc_battery"), nullptr);
++    EXPECT_NE(find(sensors, HwmonSensor::Power, "macsmc_ac"), nullptr);
++
++    for (const HwmonSensor &a : sensors.sensors()) {
++        for (const HwmonSensor &b : sensors.sensors()) {
++            if (&a != &b && a.type == b.type) {
++                EXPECT_NE(a.displayName, b.displayName) << qPrintable(a.valuePath);
++            }
++        }
++    }
++}
++
++TEST_F(UT_HwmonSensors, appleSiliconCpuAndGpuTemperature)
++{
++    install(kMacBookProM1Max);
++    HwmonSensors sensors(root());
++    sensors.scan();
++
++    // nothing read yet
++    double celsius = 0;
++    EXPECT_FALSE(sensors.cpuTemperature(celsius));
++
++    sensors.refresh();
++
++    // the hottest core, "P0-cluster Tp0I"
++    ASSERT_TRUE(sensors.cpuTemperature(celsius));
++    EXPECT_DOUBLE_EQ(celsius, 95.504);
++
++    // the hottest GPU sensor, "GPU Tg0T"
++    ASSERT_TRUE(sensors.gpuTemperature(celsius));
++    EXPECT_DOUBLE_EQ(celsius, 69.8);
++}
++
++TEST_F(UT_HwmonSensors, appleSiliconGpu)
++{
++    install(kMacBookProM1Max);
++    HwmonSensors sensors(root());
++    sensors.scan();
++    sensors.refresh();
++
++    // this kernel has no agx_stats file for the GPU of the M1 Max
++    ASSERT_EQ(sensors.gpus().size(), 1);
++    const AgxGpu &gpu = sensors.gpus().first();
++    EXPECT_EQ(gpu.name, QStringLiteral("Apple M1 Max GPU"));
++    EXPECT_FALSE(gpu.hasUsage);
++    EXPECT_FALSE(gpu.hasFrequency);
++    EXPECT_FALSE(gpu.hasPower);
++    EXPECT_FALSE(gpu.hasMemoryUsed);
++}
++
++TEST_F(UT_HwmonSensors, cpuTemperatureFallsBackToDie)
++{
++    writeChip(0, "macsmc_hwmon");
++    writeChannel(0, "temp1", "40585", "NAND Flash Temperature");
++    writeChannel(0, "temp2", "61872", "SoC Die Temperature");
++    writeChannel(0, "temp3", "58295", "GPU Tg04");
++
++    HwmonSensors sensors(root());
++    sensors.scan();
++    sensors.refresh();
++
++    double celsius = 0;
++    ASSERT_TRUE(sensors.cpuTemperature(celsius));
++    EXPECT_DOUBLE_EQ(celsius, 61.872);
++    ASSERT_TRUE(sensors.gpuTemperature(celsius));
++    EXPECT_DOUBLE_EQ(celsius, 58.295);
++}
++
++TEST_F(UT_HwmonSensors, cpuTemperatureOtherAppleLabels)
++{
++    writeChip(0, "macsmc_hwmon");
++    writeChannel(0, "temp1", "50000", "P-core 1");
++    writeChannel(0, "temp2", "52000", "E-cluster Temperature");
++    writeChannel(0, "temp3", "54000", "CPU Tp01");
++    writeChannel(0, "temp4", "70000", "Charge Regulator Temp");
++
++    HwmonSensors sensors(root());
++    sensors.scan();
++    sensors.refresh();
++
++    double celsius = 0;
++    ASSERT_TRUE(sensors.cpuTemperature(celsius));
++    EXPECT_DOUBLE_EQ(celsius, 54.0);
++    EXPECT_FALSE(sensors.gpuTemperature(celsius));
++}
++
++TEST_F(UT_HwmonSensors, cpuTemperatureIgnoresBrokenSensors)
++{
++    writeChip(0, "macsmc_hwmon");
++    writeChannel(0, "temp1", "50000", "E-cluster Te00");
++    writeChannel(0, "temp2", "-127000", "E-cluster Te01");
++    writeChannel(0, "temp3", "999000", "P0-cluster Tp00");
++    writeChannel(0, "temp4", "", "P0-cluster Tp01");
++
++    HwmonSensors sensors(root());
++    sensors.scan();
++    sensors.refresh();
++
++    double celsius = 0;
++    ASSERT_TRUE(sensors.cpuTemperature(celsius));
++    EXPECT_DOUBLE_EQ(celsius, 50.0);
++
++    const HwmonSensor *empty = find(sensors, HwmonSensor::Temperature, "P0-cluster Tp01");
++    ASSERT_NE(empty, nullptr);
++    EXPECT_FALSE(empty->valid);
++    EXPECT_EQ(HwmonSensors::formatValue(*empty), QStringLiteral("-"));
++}
++
++TEST_F(UT_HwmonSensors, cpuTemperatureIntel)
++{
++    // Documentation/hwmon/coretemp.rst
++    writeChip(0, "acpitz");
++    writeChannel(0, "temp1", "27800");
++    writeChip(1, "coretemp");
++    writeChannel(1, "temp1", "45000", "Package id 0");
++    writeChannel(1, "temp2", "47000", "Core 0");
++    writeChannel(1, "temp3", "44000", "Core 1");
++
++    HwmonSensors sensors(root());
++    sensors.scan();
++    sensors.refresh();
++
++    double celsius = 0;
++    ASSERT_TRUE(sensors.cpuTemperature(celsius));
++    EXPECT_DOUBLE_EQ(celsius, 45.0);
++    EXPECT_TRUE(sensors.gpus().isEmpty());
++}
++
++TEST_F(UT_HwmonSensors, cpuTemperatureAmd)
++{
++    // Documentation/hwmon/k10temp.rst
++    writeChip(0, "k10temp");
++    writeChannel(0, "temp1", "51250", "Tctl");
++    writeChannel(0, "temp2", "41250", "Tdie");
++    writeChannel(0, "temp3", "39000", "Tccd1");
++
++    HwmonSensors sensors(root());
++    sensors.scan();
++    sensors.refresh();
++
++    double celsius = 0;
++    ASSERT_TRUE(sensors.cpuTemperature(celsius));
++    EXPECT_DOUBLE_EQ(celsius, 51.25);
++}
++
++TEST_F(UT_HwmonSensors, noCpuSensor)
++{
++    writeChip(0, "nvme");
++    writeChannel(0, "temp1", "36850", "Composite");
++
++    HwmonSensors sensors(root());
++    sensors.scan();
++    sensors.refresh();
++
++    double celsius = 0;
++    EXPECT_FALSE(sensors.isEmpty());
++    EXPECT_FALSE(sensors.cpuTemperature(celsius));
++}
++
++TEST_F(UT_HwmonSensors, unlabelledChannelsOfOneChip)
++{
++    writeChip(2, "nct6775");
++    writeChannel(2, "temp1", "30000");
++    writeChannel(2, "temp2", "31000");
++    writeChannel(2, "temp10", "32000");
++    writeChannel(2, "in0", "1016");
++    writeChannel(2, "fan1", "0");
++    write("class/hwmon/hwmon2/intrusion0_alarm", "0\n");
++    write("class/hwmon/hwmon2/power1_average", "12500000\n");
++    write("class/hwmon/hwmon2/power2_average", "1000000\n");
++    write("class/hwmon/hwmon2/power2_input", "2000000\n");
++
++    HwmonSensors sensors(root());
++    sensors.scan();
++    sensors.refresh();
++
++    // in the order of the channel number
++    const QList<HwmonSensor> temperatures = sensors.sensors(HwmonSensor::Temperature);
++    ASSERT_EQ(temperatures.size(), 3);
++    EXPECT_EQ(temperatures.at(0).displayName, QStringLiteral("nct6775 #1"));
++    EXPECT_EQ(temperatures.at(1).displayName, QStringLiteral("nct6775 #2"));
++    EXPECT_EQ(temperatures.at(2).displayName, QStringLiteral("nct6775 #10"));
++
++    ASSERT_EQ(sensors.sensors(HwmonSensor::Voltage).size(), 1);
++    EXPECT_DOUBLE_EQ(sensors.sensors(HwmonSensor::Voltage).first().value, 1.016);
++
++    // the average stands in for a missing input only
++    const QList<HwmonSensor> power = sensors.sensors(HwmonSensor::Power);
++    ASSERT_EQ(power.size(), 2);
++    EXPECT_DOUBLE_EQ(power.at(0).value, 12.5);
++    EXPECT_DOUBLE_EQ(power.at(1).value, 2.0);
++}
++
++TEST_F(UT_HwmonSensors, parseAgxStatsQualified)
++{
++    const AgxStats stats = HwmonSensors::parseAgxStats(kAgxStatsQualified);
++    EXPECT_TRUE(stats.utilValid);
++    EXPECT_TRUE(stats.hasUtilPercent);
++    EXPECT_EQ(stats.utilPercent, 86u);
++    EXPECT_TRUE(stats.hasBusyNs);
++    EXPECT_EQ(stats.busyNs, quint64(1036248285ULL));
++    EXPECT_TRUE(stats.hasFrequencyHz);
++    EXPECT_EQ(stats.frequencyHz, quint64(1470000000ULL));
++    EXPECT_FALSE(stats.hasPowerMw);
++}
++
++TEST_F(UT_HwmonSensors, parseAgxStatsLegacy)
++{
++    const AgxStats stats = HwmonSensors::parseAgxStats(kAgxStatsLegacy);
++    EXPECT_FALSE(stats.utilValid);
++    EXPECT_FALSE(stats.hasUtilPercent);
++    EXPECT_TRUE(stats.hasBusyNs);
++    EXPECT_EQ(stats.busyNs, quint64(5500000000ULL));
++    EXPECT_TRUE(stats.hasFrequencyHz);
++    EXPECT_EQ(stats.frequencyHz, quint64(1278000000ULL));
++    EXPECT_TRUE(stats.hasPowerMw);
++    EXPECT_EQ(stats.powerMw, 4250u);
++}
++
++TEST_F(UT_HwmonSensors, parseAgxStatsWithoutNumbers)
++{
++    const AgxStats stats = HwmonSensors::parseAgxStats(
++                "utilisation_status stale\n"
++                "util_device_percent unsupported\n"
++                "util_renderer_percent 40\n"
++                "util_tiler_percent 55\n"
++                "busy_ns stale\n"
++                "\n"
++                "garbage\n");
++    EXPECT_FALSE(stats.utilValid);
++    EXPECT_TRUE(stats.hasUtilPercent);
++    EXPECT_EQ(stats.utilPercent, 55u);
++    EXPECT_FALSE(stats.hasBusyNs);
++    EXPECT_FALSE(stats.hasFrequencyHz);
++    EXPECT_FALSE(stats.hasPowerMw);
++
++    const AgxStats empty = HwmonSensors::parseAgxStats(QByteArray());
++    EXPECT_FALSE(empty.hasBusyNs);
++    EXPECT_FALSE(empty.hasUtilPercent);
++}
++
++TEST_F(UT_HwmonSensors, parseAgxMemory)
++{
++    const AgxMemory memory = HwmonSensors::parseAgxMemory(kAgxMemory);
++    EXPECT_TRUE(memory.hasUsedBytes);
++    EXPECT_EQ(memory.usedBytes, quint64(99388944ULL + 116015104ULL));
++    EXPECT_TRUE(memory.hasTotalBytes);
++    EXPECT_EQ(memory.totalBytes, quint64(3918610432ULL));
++
++    const AgxMemory none = HwmonSensors::parseAgxMemory("limit 0\n");
++    EXPECT_FALSE(none.hasUsedBytes);
++    EXPECT_FALSE(none.hasTotalBytes);
++}
++
++TEST_F(UT_HwmonSensors, agxNames)
++{
++    EXPECT_EQ(HwmonSensors::agxNameFromCompatible("apple,agx-t8103"), QStringLiteral("Apple M1 GPU"));
++    EXPECT_EQ(HwmonSensors::agxNameFromCompatible("apple,agx-t6001"), QStringLiteral("Apple M1 Max GPU"));
++    EXPECT_EQ(HwmonSensors::agxNameFromCompatible("apple,agx-t6050"), QStringLiteral("Apple M5 Pro GPU"));
++    EXPECT_EQ(HwmonSensors::agxNameFromCompatible("apple,agx-unknown"), QStringLiteral("Apple AGX GPU"));
++    EXPECT_EQ(HwmonSensors::agxNameFromCompatible(QByteArray()), QStringLiteral("Apple AGX GPU"));
++}
++
++TEST_F(UT_HwmonSensors, gpuUsageFromBusyTime)
++{
++    write("class/drm/card0/device/uevent", "DRIVER=asahi\nOF_COMPATIBLE_0=apple,agx-t8112\n");
++    write("class/drm/card0/device/agx_stats", "busy_ns 1000000000\npower_mw 4250\nrequested_frequency_hz 1278000000\n");
++    write("class/drm/card0/device/gpu_memory", kAgxMemory);
++
++    HwmonSensors sensors(root());
++    sensors.scan();
++    ASSERT_EQ(sensors.gpus().size(), 1);
++    EXPECT_EQ(sensors.gpus().first().name, QStringLiteral("Apple M2 GPU"));
++    EXPECT_FALSE(sensors.isEmpty());
++
++    // one reading is not enough for a share of the time
++    sensors.refresh(10000000000LL);
++    EXPECT_FALSE(sensors.gpus().first().hasUsage);
++    EXPECT_TRUE(sensors.gpus().first().hasPower);
++    EXPECT_DOUBLE_EQ(sensors.gpus().first().powerWatts, 4.25);
++    EXPECT_TRUE(sensors.gpus().first().hasFrequency);
++    EXPECT_DOUBLE_EQ(sensors.gpus().first().frequencyMHz, 1278.0);
++    EXPECT_TRUE(sensors.gpus().first().hasMemoryUsed);
++    EXPECT_EQ(sensors.gpus().first().memoryUsed, quint64(215404048ULL));
++    EXPECT_TRUE(sensors.gpus().first().hasMemoryTotal);
++
++    // busy for 0.5 s of the 2 s since
++    write("class/drm/card0/device/agx_stats", "busy_ns 1500000000\n");
++    sensors.refresh(12000000000LL);
++    ASSERT_TRUE(sensors.gpus().first().hasUsage);
++    EXPECT_DOUBLE_EQ(sensors.gpus().first().usage, 25.0);
++    EXPECT_FALSE(sensors.gpus().first().hasPower);
++
++    // a counter that went back, after the GPU was reset: no figure this time
++    write("class/drm/card0/device/agx_stats", "busy_ns 100\n");
++    sensors.refresh(14000000000LL);
++    EXPECT_FALSE(sensors.gpus().first().hasUsage);
++
++    write("class/drm/card0/device/agx_stats", "busy_ns 4000000100\n");
++    sensors.refresh(16000000000LL);
++    ASSERT_TRUE(sensors.gpus().first().hasUsage);
++    EXPECT_DOUBLE_EQ(sensors.gpus().first().usage, 100.0);
++}
++
++TEST_F(UT_HwmonSensors, gpuUsageFromFirmware)
++{
++    write("class/drm/card0/device/uevent", "DRIVER=drm_aurora\nOF_COMPATIBLE_0=apple,agx-t8132\n");
++    write("class/drm/card0/device/agx_stats", kAgxStatsQualified);
++
++    HwmonSensors sensors(root());
++    sensors.scan();
++    ASSERT_EQ(sensors.gpus().size(), 1);
++
++    // the firmware's figure until the busy time has two readings
++    sensors.refresh(1000000000LL);
++    ASSERT_TRUE(sensors.gpus().first().hasUsage);
++    EXPECT_DOUBLE_EQ(sensors.gpus().first().usage, 86.0);
++    EXPECT_DOUBLE_EQ(sensors.gpus().first().frequencyMHz, 1470.0);
++
++    QByteArray next(kAgxStatsQualified);
++    next.replace("busy_ns 1036248285", "busy_ns 2036248285");
++    write("class/drm/card0/device/agx_stats", next);
++    sensors.refresh(3000000000LL);
++    ASSERT_TRUE(sensors.gpus().first().hasUsage);
++    EXPECT_DOUBLE_EQ(sensors.gpus().first().usage, 50.0);
++}
++
++TEST_F(UT_HwmonSensors, otherGpuDriversAreNotAgx)
++{
++    write("class/drm/card0/device/uevent", "DRIVER=amdgpu\nPCI_CLASS=30000\n");
++    write("class/drm/card1/device/uevent", "DRIVER=apple-drm\nOF_COMPATIBLE_0=apple,display-subsystem\n");
++
++    HwmonSensors sensors(root());
++    sensors.scan();
++    EXPECT_TRUE(sensors.gpus().isEmpty());
++    EXPECT_TRUE(sensors.isEmpty());
++}
++
++} // namespace

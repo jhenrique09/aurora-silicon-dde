@@ -1,0 +1,98 @@
+From: aurora-silicon-dde <noreply@invalid>
+Date: Sat, 26 Dec 2026 12:10:00 -0300
+Subject: [PATCH] translations: pt_BR for the sensors page
+
+Brazilian Portuguese for the strings of the Sensors page and of the
+temperature row of the CPU page.  Not meant for upstream, whose
+translations come from Transifex.
+---
+ .../translations/deepin-system-monitor_pt_BR.ts   | 63 +++++++++++++++++++++
+ 1 file changed, 63 insertions(+)
+
+diff --git a/deepin-system-monitor-main/translations/deepin-system-monitor_pt_BR.ts b/deepin-system-monitor-main/translations/deepin-system-monitor_pt_BR.ts
+index ab99ea2..a5687af 100644
+--- a/deepin-system-monitor-main/translations/deepin-system-monitor_pt_BR.ts
++++ b/deepin-system-monitor-main/translations/deepin-system-monitor_pt_BR.ts
+@@ -65,6 +65,11 @@
+ </context>
+ <context>
+     <name>CPUSummaryTableModel</name>
++    <message>
++        <location filename="../gui/cpu_summary_view_widget.h"/>
++        <source>Temperature</source>
++        <translation>Temperatura</translation>
++    </message>
+     <message>
+         <location filename="../gui/cpu_summary_view_widget.h" line="91"/>
+         <source>Utilization</source>
+@@ -864,6 +869,11 @@ Continuar?</translation>
+ </context>
+ <context>
+     <name>Process.Graph.View</name>
++    <message>
++        <location filename="../gui/detail_view_stacked_widget.cpp"/>
++        <source>Sensors</source>
++        <translation>Sensores</translation>
++    </message>
+     <message>
+         <location filename="../compact_cpu_monitor.cpp" line="233"/>
+         <location filename="../cpu_monitor.cpp" line="233"/>
+@@ -1481,4 +1491,57 @@ Continuar?</translation>
+         <translation>Usuário padrão</translation>
+     </message>
+ </context>
++<context>
++    <name>SensorDetailViewWidget</name>
++    <message>
++        <location filename="../gui/sensor_detail_view_widget.cpp"/>
++        <source>Fans</source>
++        <translation>Ventoinhas</translation>
++    </message>
++    <message>
++        <location filename="../gui/sensor_detail_view_widget.cpp"/>
++        <source>Power</source>
++        <translation>Potência</translation>
++    </message>
++    <message>
++        <location filename="../gui/sensor_detail_view_widget.cpp"/>
++        <source>Graphics</source>
++        <translation>GPU</translation>
++    </message>
++    <message>
++        <location filename="../gui/sensor_detail_view_widget.cpp"/>
++        <source>Temperature</source>
++        <translation>Temperatura</translation>
++    </message>
++    <message>
++        <location filename="../gui/sensor_detail_view_widget.cpp"/>
++        <source>Voltage</source>
++        <translation>Tensão</translation>
++    </message>
++    <message>
++        <location filename="../gui/sensor_detail_view_widget.cpp"/>
++        <source>Current</source>
++        <translation>Corrente</translation>
++    </message>
++    <message>
++        <location filename="../gui/sensor_detail_view_widget.cpp"/>
++        <source>Model</source>
++        <translation>Modelo</translation>
++    </message>
++    <message>
++        <location filename="../gui/sensor_detail_view_widget.cpp"/>
++        <source>Utilization</source>
++        <translation>Utilização</translation>
++    </message>
++    <message>
++        <location filename="../gui/sensor_detail_view_widget.cpp"/>
++        <source>Frequency</source>
++        <translation>Frequência</translation>
++    </message>
++    <message>
++        <location filename="../gui/sensor_detail_view_widget.cpp"/>
++        <source>Memory</source>
++        <translation>Memória</translation>
++    </message>
++</context>
+ </TS>
+\ No newline at end of file
