@@ -50,14 +50,14 @@ On the test machine, in the Treeland session:
 |---|---|
 | Internal panel brightness | Works: slider, brightness keys, power saving, with a perceptual curve |
 | Night light | Works on the internal panel, through the color matrix of the CRTC |
-| Ambient white point | Works with `aurora-dde-whitepoint`. Turned on and off from the command line; there is no switch in the Control Center |
+| Ambient white point | Works with `aurora-dde-whitepoint`. Off by default: `aurora-dde-whitepoint enable` turns it on. There is no switch in the Control Center |
 | Speakers and internal microphone | Work, listed and selectable in the Control Center |
 | Notch | Hidden by default; `aurora-control notch on` and `off` take effect in the running session |
-| Touch ID | Enrollment in the Control Center, `sudo`, polkit dialogs and the lock screen. The login screen asks for the password only |
+| Touch ID | Enrollment in the Control Center, `sudo`, polkit dialogs and the lock screen. The login screen asks for the password only, on purpose: a session that a fingerprint started could not unlock the keyring |
 | Displays | Main screen selector, Identify and readable monitor names in the Control Center |
 | About page | The Control Center shows the name, edition, logo and site of Aurora, from `os-release`, and "Treeland (Wayland)" as the display server |
 | Screen recorder | Works, encoded in software. The video stutters a little; not looked into |
-| System monitor | Sensors page (temperatures, fan speeds, power) and CPU temperature. GPU usage is missing: the kernel driver does not report it for this GPU firmware |
+| System monitor | Sensors page (temperatures, fan speeds, power) and CPU temperature. GPU usage is missing: the kernel driver does not report it for this GPU firmware ([aurora-silicon/linux#8620](https://github.com/aurora-silicon/linux/issues/8620)) |
 | Keyboard | Mission Control key opens the multitasking view; screenshot keys |
 | Vulkan renderer | In use. With the `dde-wlroots` of this repository Treeland finds the GPU by itself; the drop-in for `treeland.service` that named the render node was removed and is not needed anymore. `aurora-dde-platform-vulkan`, which looks the node up at every start, was built and not installed |
 | Force Touch trackpad settings | Packages installed. This Mac has a trackpad the settings do not apply to, so the page stays hidden and only that was checked |
@@ -67,12 +67,14 @@ What does not, yet:
 
 - **There is no installer image.** DDE goes on top of an Aurora image, by
   hand, as the guides below describe.
-- **The login screen takes the password only.** The fingerprint works from
-  the lock screen on.
 - **The ambient white point has no switch in the Control Center.** It is
-  turned on and off from the command line.
+  off by default, and turned on and off from the command line:
+  `aurora-dde-whitepoint enable`, `aurora-dde-whitepoint disable`.
 - **GPU usage is missing from the System Monitor**, because the kernel driver
-  does not report it for this GPU firmware.
+  does not report it for this GPU firmware. That is
+  [aurora-silicon/linux#8620](https://github.com/aurora-silicon/linux/issues/8620); the kernel
+  changes for it are [#8622](https://github.com/aurora-silicon/linux/pull/8622), which is merged, and
+  [#8638](https://github.com/aurora-silicon/linux/pull/8638) and [#8639](https://github.com/aurora-silicon/linux/pull/8639), which are open.
 - **Recorded video stutters a little.** The screen recorder encodes in
   software; the cause was not looked into.
 - **The Force Touch settings were not exercised.** The test Mac has a
@@ -165,7 +167,7 @@ Copr needs a URL to download.
 | Package | Version | What it is |
 |---|---|---|
 | [dde-fprintd-bridge](packages/dde-fprintd-bridge/README.md) | `0.4.0-1` | The fingerprint service the accounts page of `dde-control-center` talks to, on top of fprintd. Without it the fingerprint page stays hidden |
-| [aurora-dde-whitepoint](packages/aurora-dde-whitepoint/README.md) | `0.1.0-1` | Follows the ambient light sensor and sets the white point of the screens through the protocol added to `treeland` |
+| [aurora-dde-whitepoint](packages/aurora-dde-whitepoint/README.md) | `0.2.0-1` | Follows the ambient light sensor and sets the white point of the screens through the protocol added to `treeland`. Off until `aurora-dde-whitepoint enable` |
 | [aurora-dde-platform](packages/aurora-dde-platform/README.md) | `0.1.0-1` | Apple Silicon configuration for DDE on Aurora: notch and boot splash for ddm, default shortcuts, power button. Has the `vulkan` subpackage |
 | [aurora-dde-trackpad](packages/aurora-dde-trackpad/README.md) | `0.1.0-1` | Click settings of the Force Touch trackpad, with Aurora's helper |
 | [aurora-dde-trackpad-dcc](packages/aurora-dde-trackpad-dcc/README.md) | `0.1.0-1` | The same settings in the Touchpad page of `dde-control-center` |

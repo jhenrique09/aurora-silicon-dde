@@ -142,7 +142,7 @@ page stays hidden: `rpm -q dde-fprintd-bridge`.
 | Setting | Command |
 | --- | --- |
 | Show or hide the notch area | `aurora-control notch on`, `aurora-control notch off`. Takes effect in the running session |
-| Ambient white point | `aurora-dde-whitepoint status`, `aurora-dde-whitepoint disable`, `aurora-dde-whitepoint enable` |
+| Ambient white point | Off by default. `aurora-dde-whitepoint enable` turns it on, `aurora-dde-whitepoint disable` off, and `aurora-dde-whitepoint status` shows what it is doing |
 
 ## Optional packages
 
