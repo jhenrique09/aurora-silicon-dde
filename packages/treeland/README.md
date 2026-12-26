@@ -6,7 +6,7 @@ and how to build them.
 
 ## Aurora Silicon DDE changes
 
-Packaged as `treeland 0.12.6-4.20261226git.aurora9`. Brightness of a panel that has a backlight and no gamma LUT, with a perceptual curve; corner radius of popups shown again; the Info key; lines around a software cursor; night light through the color matrix of the CRTC; fingerprint on the lock screen; a mode list that changes in a running session; a transient white point.
+Packaged as `treeland 0.12.6-4.20261226git.aurora10`. Brightness of a panel that has a backlight and no gamma LUT, with a perceptual curve; corner radius of popups shown again; the Info key; lines around a software cursor; night light through the color matrix of the CRTC; fingerprint on the lock screen; a mode list that changes in a running session; a transient white point.
 
 Build the `ddm` and `dde-wlroots` of this project first: the spec needs `ddm-devel(fingerprint-unlock)` and the `.aurora3` dde-wlroots, which is linked statically.
 

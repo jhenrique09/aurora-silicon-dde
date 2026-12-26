@@ -15,7 +15,9 @@ does. When the output has no gamma LUT, commit the same gains as a matrix
 color transform instead. Whether the backend can take one is found out
 with a test commit of an identity matrix, since wlroots has no query for
 it; the DRM backend of dde-wlroots programs the matrix as the CTM. With a
-backend that rejects the matrix nothing changes.
+backend that rejects the matrix nothing changes. An output of a secondary
+GPU is treated as having no matrix: the DRM backend cannot test a commit
+there and answers every test with success.
 
 On such an output:
 
@@ -27,22 +29,27 @@ On such an output:
   it. Without a backlight, or when the backlight write fails, the matrix
   makes up the brightness, as the gamma ramp does;
 - identity gains commit no color transform, which clears the matrix. The
-  default color temperature (6600 K) is the identity, so nothing is
-  programmed until the color temperature is changed.
+  default color temperature (6600 K) is the identity, so no matrix is
+  programmed until the color temperature is changed;
+- the first request an Output object gets is always committed, identity
+  included. The CRTC keeps its matrix when the object that programmed it
+  is replaced, as happens when an output leaves copy mode, so a new object
+  cannot tell what is there.
 
 Outputs with a gamma LUT, and outputs with neither, behave as before.
 
 The conversion moves to outputcolor.h, unchanged, so that it can be
-tested: tests/test_output_color covers the gains and the matrix.
+tested: tests/test_output_color covers the gains, the matrix and when a
+matrix has to be committed.
 ---
  src/CMakeLists.txt                     |   1 +
- src/output/output.cpp                  | 124 +++++++++++++++------
- src/output/output.h                    |   6 +
- src/output/outputcolor.h               |  73 ++++++++++++
+ src/output/output.cpp                  | 132 +++++++++++++++-----
+ src/output/output.h                    |   9 ++
+ src/output/outputcolor.h               |  83 +++++++++++++
  tests/CMakeLists.txt                   |   1 +
  tests/test_output_color/CMakeLists.txt |  24 ++++
- tests/test_output_color/main.cpp       | 148 +++++++++++++++++++++++++
- 7 files changed, 346 insertions(+), 31 deletions(-)
+ tests/test_output_color/main.cpp       | 164 +++++++++++++++++++++++++
+ 7 files changed, 383 insertions(+), 31 deletions(-)
  create mode 100644 src/output/outputcolor.h
  create mode 100644 tests/test_output_color/CMakeLists.txt
  create mode 100644 tests/test_output_color/main.cpp
@@ -60,7 +67,7 @@ index 75ea8c1..6d861d0 100644
          output/outputmanager.h
          output/placementtracker.cpp
 diff --git a/src/output/output.cpp b/src/output/output.cpp
-index a704034..a633f11 100644
+index a704034..92e64eb 100644
 --- a/src/output/output.cpp
 +++ b/src/output/output.cpp
 @@ -1557,8 +1557,9 @@ void Output::applyOutputColorConfig()
@@ -118,7 +125,7 @@ index a704034..a633f11 100644
      for (size_t i = 0; i < gammaSize; ++i) {
          double normalized = static_cast<double>(i) / static_cast<double>(gammaSize - 1);
  
-@@ -1635,6 +1620,40 @@ static inline void generateGammaLUT(uint32_t colorTemperature,
+@@ -1635,6 +1620,48 @@ static inline void generateGammaLUT(uint32_t colorTemperature,
  
  }
  
@@ -137,6 +144,14 @@ index a704034..a633f11 100644
 +
 +    if (m_colorMatrixSupported)
 +        return true;
++
++    // The DRM backend cannot test a commit on a secondary GPU and reports
++    // success for every one of them. The test below would then say yes for
++    // an output without a colour matrix, and every commit of one would fail
++    // afterwards. Such an output is treated as having none.
++    if (wlr_output_is_drm(native->handle())
++        && wlr_drm_backend_get_parent(native->handle()->backend))
++        return false;
 +
 +    const auto identity = OutputColor::toMatrix(OutputColor::identityGains);
 +    auto *tr = wlr_color_transform_init_matrix(identity.data());
@@ -159,7 +174,7 @@ index a704034..a633f11 100644
  // TODO: better Chromatic Adaptation algorithms can be implemented when the wlr_color_transform
  // api is available. For now RGB scaling is used due to limitation of gamma LUT table.
  // see: http://www.brucelindbloom.com/index.html?ChromAdaptEval.html
-@@ -1664,8 +1683,12 @@ void Output::setOutputColor(qreal brightness,
+@@ -1664,8 +1691,12 @@ void Output::setOutputColor(qreal brightness,
      colorTemperature = std::clamp(colorTemperature, 1000u, 20000u);
  
      const size_t gammaSize = wlr_output_get_gamma_size(native->handle());
@@ -174,7 +189,7 @@ index a704034..a633f11 100644
          // Report unsupported before touching backlight or config so that the
          // protocol promise "settings remain unchanged" holds.
          if (resultCallback)
-@@ -1711,7 +1734,7 @@ void Output::setOutputColor(qreal brightness,
+@@ -1711,7 +1742,7 @@ void Output::setOutputColor(qreal brightness,
          brightnessCorrection = brightness;
      }
  
@@ -183,7 +198,7 @@ index a704034..a633f11 100644
          if (backlightApplied) {
              targetConfig->setBrightness(brightness);
              m_appliedBrightness = brightness;
-@@ -1726,6 +1749,32 @@ void Output::setOutputColor(qreal brightness,
+@@ -1726,6 +1757,32 @@ void Output::setOutputColor(qreal brightness,
          return;
      }
  
@@ -203,7 +218,7 @@ index a704034..a633f11 100644
 +        const bool colorTransformStaged =
 +            staged && (staged->committed & WLR_OUTPUT_STATE_COLOR_TRANSFORM);
 +        if (!colorTransformStaged
-+            && OutputColor::sameGains(*matrixGains, m_appliedColorGains)) {
++            && !OutputColor::matrixCommitNeeded(*matrixGains, m_appliedColorGains)) {
 +            // The matrix on the output already has these gains (no matrix
 +            // counts as the identity), so there is nothing to commit.
 +            const auto result = finishColorCommit(targetConfig, true, brightness, colorTemperature);
@@ -216,7 +231,7 @@ index a704034..a633f11 100644
      QVector<uint16_t> r(gammaSize);
      QVector<uint16_t> g(gammaSize);
      QVector<uint16_t> b(gammaSize);
-@@ -1750,12 +1799,22 @@ void Output::setOutputColor(qreal brightness,
+@@ -1750,12 +1807,22 @@ void Output::setOutputColor(qreal brightness,
              resultCallback(CommitColorResult::Failed);
          return;
      }
@@ -245,7 +260,7 @@ index a704034..a633f11 100644
          if (resultCallback)
              resultCallback(CommitColorResult::Failed);
          return;
-@@ -1770,11 +1829,14 @@ void Output::setOutputColor(qreal brightness,
+@@ -1770,11 +1837,14 @@ void Output::setOutputColor(qreal brightness,
      }
      outputHelper->scheduleCommitJob(
          [self = QPointer<Output>(this), target = QPointer<OutputConfig>(targetConfig),
@@ -262,7 +277,7 @@ index a704034..a633f11 100644
                  resultCallback(result);
          },
 diff --git a/src/output/output.h b/src/output/output.h
-index 48cba60..a78bf47 100644
+index 48cba60..e31b9ee 100644
 --- a/src/output/output.h
 +++ b/src/output/output.h
 @@ -4,6 +4,7 @@
@@ -281,23 +296,26 @@ index 48cba60..a78bf47 100644
  
      std::optional<QPointF> calculateBasePosition(SurfaceWrapper *surface, const QPointF &dPos) const;
      void unconstrainPopupSurface(SurfaceWrapper *surface);
-@@ -327,6 +329,10 @@ private:
+@@ -327,6 +329,13 @@ private:
      // The negative / zero defaults mean "never applied".
      qreal m_appliedBrightness = -1;
      uint32_t m_appliedColorTemperature = 0;
-+    // Outputs without a gamma LUT: gains of the colour matrix last committed.
-+    // No matrix on the output is the same as the identity.
-+    OutputColor::Gains m_appliedColorGains = OutputColor::identityGains;
++    // Outputs without a gamma LUT: gains of the colour matrix this object last
++    // committed. No matrix on the output is the same as the identity. Empty
++    // until the first commit: the CRTC keeps its matrix when the object that
++    // programmed it is replaced, as happens when an output leaves copy mode,
++    // so a new object cannot tell what is there.
++    std::optional<OutputColor::Gains> m_appliedColorGains;
 +    bool m_colorMatrixSupported = false;
  };
  
  Q_DECLARE_OPAQUE_POINTER(WAYLIB_SERVER_NAMESPACE::WOutputItem *)
 diff --git a/src/output/outputcolor.h b/src/output/outputcolor.h
 new file mode 100644
-index 0000000..68ab9c7
+index 0000000..18ae830
 --- /dev/null
 +++ b/src/output/outputcolor.h
-@@ -0,0 +1,73 @@
+@@ -0,0 +1,83 @@
 +// Copyright (C) 2026 aurora-silicon-dde contributors
 +// SPDX-License-Identifier: Apache-2.0 OR LGPL-3.0-only OR GPL-2.0-only OR GPL-3.0-only
 +
@@ -312,6 +330,7 @@ index 0000000..68ab9c7
 +#include <cmath>
 +#include <cstddef>
 +#include <cstdint>
++#include <optional>
 +
 +namespace OutputColor {
 +
@@ -329,6 +348,15 @@ index 0000000..68ab9c7
 +            return false;
 +    }
 +    return true;
++}
++
++// Whether a colour matrix with the wanted gains has to be committed, given
++// the gains of the matrix the output is known to carry. When they are not
++// known the answer is yes, identity included: the output may still carry a
++// matrix that somebody else programmed, and only a commit replaces it.
++inline bool matrixCommitNeeded(const Gains &wanted, const std::optional<Gains> &applied)
++{
++    return !applied || !sameGains(wanted, *applied);
 +}
 +
 +inline void kelvinToRGB(double kelvin, double &r, double &g, double &b)
@@ -372,10 +400,10 @@ index 0000000..68ab9c7
 +
 +} // namespace OutputColor
 diff --git a/tests/CMakeLists.txt b/tests/CMakeLists.txt
-index 816514f..b74ace0 100644
+index c584fe0..75d568c 100644
 --- a/tests/CMakeLists.txt
 +++ b/tests/CMakeLists.txt
-@@ -18,4 +18,5 @@ add_subdirectory(test_shortcut_normalization)
+@@ -19,4 +19,5 @@ add_subdirectory(test_shortcut_normalization)
  add_subdirectory(test_user_config_backend)
  
  add_subdirectory(test_workspace_swipe)
@@ -413,10 +441,10 @@ index 0000000..92044b7
 +)
 diff --git a/tests/test_output_color/main.cpp b/tests/test_output_color/main.cpp
 new file mode 100644
-index 0000000..4e57d2f
+index 0000000..e0e9dbb
 --- /dev/null
 +++ b/tests/test_output_color/main.cpp
-@@ -0,0 +1,148 @@
+@@ -0,0 +1,164 @@
 +// Copyright (C) 2026 aurora-silicon-dde contributors
 +// SPDX-License-Identifier: Apache-2.0 OR LGPL-3.0-only OR GPL-2.0-only OR GPL-3.0-only
 +
@@ -522,6 +550,22 @@ index 0000000..4e57d2f
 +        QVERIFY(!OutputColor::sameGains(gains, { 1.0, 0.8, 0.6001 }));
 +        QVERIFY(!OutputColor::sameGains(OutputColor::gains(6500, 1.0),
 +                                        OutputColor::identityGains));
++    }
++
++    // A matrix is committed when the gains change, and always when the gains
++    // on the output are not known: a new Output object may sit on a CRTC that
++    // still carries the matrix of the object it replaces, so even the
++    // identity has to be committed once.
++    void unknownMatrixIsAlwaysCommitted()
++    {
++        const auto warm = OutputColor::gains(4000, 1.0);
++        QVERIFY(OutputColor::matrixCommitNeeded(OutputColor::identityGains, std::nullopt));
++        QVERIFY(OutputColor::matrixCommitNeeded(warm, std::nullopt));
++        QVERIFY(!OutputColor::matrixCommitNeeded(OutputColor::identityGains,
++                                                 OutputColor::identityGains));
++        QVERIFY(!OutputColor::matrixCommitNeeded(warm, warm));
++        QVERIFY(OutputColor::matrixCommitNeeded(OutputColor::identityGains, warm));
++        QVERIFY(OutputColor::matrixCommitNeeded(warm, OutputColor::identityGains));
 +    }
 +
 +    // The matrix is diagonal, row-major, and carries the gains in R, G, B order.

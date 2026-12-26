@@ -5,7 +5,7 @@
 
 Name:           treeland
 Version:        0.12.6
-Release:        4.20261226git%{shortcommit}%{?dist}.aurora9
+Release:        4.20261226git%{shortcommit}%{?dist}.aurora10
 Summary:        Wayland compositor for the Deepin desktop environment
 License:        (Apache-2.0 OR LGPL-3.0-only OR GPL-2.0-only OR GPL-3.0-only) AND MIT AND CC0-1.0
 URL:            https://github.com/Fedora-Remix-DDE/treeland-enhanced
@@ -251,6 +251,16 @@ popd
 #   dh_installsystemd --no-start --no-stop-on-upgrade
 
 %changelog
+* Sat Dec 26 2026 aurora-silicon-dde <noreply@invalid> - 0.12.6-4.20261226gitd8e57fe.aurora10
+- Night light through the color matrix: the first color request of an output
+  object is always committed. An output that left copy mode could keep the
+  matrix it had before, because the new object took the output for neutral.
+- Night light through the color matrix: an output of a secondary GPU is not
+  taken for one with a color matrix. The DRM backend passes every test commit
+  there, and each night light step failed afterwards.
+- White point: an output that leaves copy mode starts with the white point of
+  the session instead of waiting for the next change of it.
+
 * Sat Dec 26 2026 aurora-silicon-dde <noreply@invalid> - 0.12.6-4.20261226gitd8e57fe.aurora9
 - Lock screen: say "Too many attempts" when the fingerprint reader gave up.
 
