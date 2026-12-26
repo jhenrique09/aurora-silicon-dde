@@ -1,0 +1,567 @@
+From: aurora-silicon-dde <noreply@invalid>
+Date: Sat, 26 Dec 2026 01:00:00 -0300
+Subject: [PATCH] output: apply the color temperature through the color matrix
+ without a gamma LUT
+
+Output::setOutputColor() turns the color temperature and the brightness
+into one gain per channel and commits them as a linear gamma ramp. An
+output without a gamma LUT could not take a color temperature at all, so
+the night light did nothing there. That is the case on Apple Silicon
+laptops: the display coprocessor exposes a color matrix (the KMS "CTM"
+property of the CRTC) and no gamma LUT.
+
+A diagonal 3x3 matrix scales each channel exactly like the linear ramp
+does. When the output has no gamma LUT, commit the same gains as a matrix
+color transform instead. Whether the backend can take one is found out
+with a test commit of an identity matrix, since wlroots has no query for
+it; the DRM backend of dde-wlroots programs the matrix as the CTM. With a
+backend that rejects the matrix nothing changes.
+
+On such an output:
+
+- a request with a color temperature, alone or together with a brightness,
+  is applied in full instead of being rejected as unsupported;
+- the brightness stays with the backlight when there is one. The matrix
+  carries the color temperature only, and is not committed again when the
+  gains did not change, so moving the brightness slider does not reprogram
+  it. Without a backlight, or when the backlight write fails, the matrix
+  makes up the brightness, as the gamma ramp does;
+- identity gains commit no color transform, which clears the matrix. The
+  default color temperature (6600 K) is the identity, so nothing is
+  programmed until the color temperature is changed.
+
+Outputs with a gamma LUT, and outputs with neither, behave as before.
+
+The conversion moves to outputcolor.h, unchanged, so that it can be
+tested: tests/test_output_color covers the gains and the matrix.
+---
+ src/CMakeLists.txt                     |   1 +
+ src/output/output.cpp                  | 124 +++++++++++++++------
+ src/output/output.h                    |   6 +
+ src/output/outputcolor.h               |  73 ++++++++++++
+ tests/CMakeLists.txt                   |   1 +
+ tests/test_output_color/CMakeLists.txt |  24 ++++
+ tests/test_output_color/main.cpp       | 148 +++++++++++++++++++++++++
+ 7 files changed, 346 insertions(+), 31 deletions(-)
+ create mode 100644 src/output/outputcolor.h
+ create mode 100644 tests/test_output_color/CMakeLists.txt
+ create mode 100644 tests/test_output_color/main.cpp
+
+diff --git a/src/CMakeLists.txt b/src/CMakeLists.txt
+index 75ea8c1..6d861d0 100644
+--- a/src/CMakeLists.txt
++++ b/src/CMakeLists.txt
+@@ -225,6 +225,7 @@ qt_add_qml_module(libtreeland
+         output/output.h
+         output/backlight.h
+         output/backlight.cpp
++        output/outputcolor.h
+         output/outputmanager.cpp
+         output/outputmanager.h
+         output/placementtracker.cpp
+diff --git a/src/output/output.cpp b/src/output/output.cpp
+index a704034..a633f11 100644
+--- a/src/output/output.cpp
++++ b/src/output/output.cpp
+@@ -1557,8 +1557,9 @@ void Output::applyOutputColorConfig()
+         auto *native = output();
+         if (!native)
+             return;
+-        // Color temperature is implemented with the gamma LUT. When the output
+-        // has no LUT the value can never be applied, so do not request it:
++        // Color temperature is implemented with the gamma LUT or, without
++        // one, with the colour matrix. When the output has neither the value
++        // can never be applied, so do not request it:
+         // setOutputColor() would report Unsupported and return before the
+         // backlight is touched, dropping the brightness restore as well. That
+         // leaves the panel at hardware defaults (full backlight, no
+@@ -1566,7 +1567,8 @@ void Output::applyOutputColorConfig()
+         // though the brightness is in the persisted config. Restoring the
+         // brightness alone is as much as this hardware can honour.
+         const bool colorTemperatureSupported =
+-            wlr_output_get_gamma_size(native->handle()) > 0;
++            wlr_output_get_gamma_size(native->handle()) > 0
++            || supportsColorMatrix();
+         setOutputColor(outputConfig->brightness(),
+                        colorTemperatureSupported
+                            ? static_cast<uint32_t>(outputConfig->colorTemperature())
+@@ -1591,23 +1593,6 @@ void Output::applyOutputColorConfig()
+ }
+ 
+ namespace {
+-static inline void kelvinToRGB(double kelvin, double &r, double &g, double &b)
+-{
+-    kelvin = std::clamp(kelvin, 1000.0, 20000.0) / 100.0;
+-
+-    if (kelvin <= 66.0) r = 1.0;
+-    else r = std::clamp(329.698727446 * std::pow(kelvin - 60.0, -0.1332047592) / 255.0, 0.0, 1.0);
+-
+-    if (kelvin <= 66.0)
+-        g = std::clamp((99.4708025861 * std::log(kelvin) - 161.1195681661) / 255.0, 0.0, 1.0);
+-    else
+-        g = std::clamp(288.1221695283 * std::pow(kelvin - 60.0, -0.0755148492) / 255.0, 0.0, 1.0);
+-
+-    if (kelvin >= 66.0) b = 1.0;
+-    else if (kelvin <= 19.0) b = 0.0;
+-    else b = std::clamp((138.5177312231 * std::log(kelvin - 10.0) - 305.0447927307) / 255.0, 0.0, 1.0);
+-}
+-
+ static inline void generateGammaLUT(uint32_t colorTemperature,
+                                     qreal brightness,
+                                     size_t gammaSize,
+@@ -1620,7 +1605,7 @@ static inline void generateGammaLUT(uint32_t colorTemperature,
+     }
+ 
+     double cr, cg, cb;
+-    kelvinToRGB(static_cast<double>(colorTemperature), cr, cg, cb);
++    OutputColor::kelvinToRGB(static_cast<double>(colorTemperature), cr, cg, cb);
+     for (size_t i = 0; i < gammaSize; ++i) {
+         double normalized = static_cast<double>(i) / static_cast<double>(gammaSize - 1);
+ 
+@@ -1635,6 +1620,40 @@ static inline void generateGammaLUT(uint32_t colorTemperature,
+ 
+ }
+ 
++// Whether the backend can apply a 3x3 colour matrix to this output. The DRM
++// backend programs it as the CRTC "CTM" property, which is the only colour
++// control of some KMS drivers (Apple silicon DCP has a CTM but no gamma LUT).
++// wlroots has no query for it, so ask with a test commit of an identity
++// matrix; a backend that cannot take the matrix fails the test.
++bool Output::supportsColorMatrix()
++{
++    auto *native = output();
++    // A disabled output has no CRTC: there is nothing to test against and
++    // nothing to program, just like its gamma size reads as zero.
++    if (!native || !native->handle()->enabled)
++        return false;
++
++    if (m_colorMatrixSupported)
++        return true;
++
++    const auto identity = OutputColor::toMatrix(OutputColor::identityGains);
++    auto *tr = wlr_color_transform_init_matrix(identity.data());
++    if (!tr)
++        return false;
++
++    wlr_output_state state;
++    wlr_output_state_init(&state);
++    wlr_output_state_set_color_transform(&state, tr);
++    wlr_color_transform_unref(tr);
++    const bool supported = wlr_output_test_state(native->handle(), &state);
++    wlr_output_state_finish(&state);
++
++    // Only a positive answer is final: the test also fails while the session
++    // is inactive.
++    m_colorMatrixSupported = supported;
++    return supported;
++}
++
+ // TODO: better Chromatic Adaptation algorithms can be implemented when the wlr_color_transform
+ // api is available. For now RGB scaling is used due to limitation of gamma LUT table.
+ // see: http://www.brucelindbloom.com/index.html?ChromAdaptEval.html
+@@ -1664,8 +1683,12 @@ void Output::setOutputColor(qreal brightness,
+     colorTemperature = std::clamp(colorTemperature, 1000u, 20000u);
+ 
+     const size_t gammaSize = wlr_output_get_gamma_size(native->handle());
+-    if (gammaSize == 0 && colorTemperatureRequested) {
+-        // No gamma LUT: a requested color temperature cannot be applied at all.
++    // Without a gamma LUT the same per-channel gains go to the colour matrix.
++    const bool useColorMatrix = gammaSize == 0 && supportsColorMatrix();
++    const bool colorSupported = gammaSize > 0 || useColorMatrix;
++    if (!colorSupported && colorTemperatureRequested) {
++        // No gamma LUT and no colour matrix: a requested color temperature
++        // cannot be applied at all.
+         // Report unsupported before touching backlight or config so that the
+         // protocol promise "settings remain unchanged" holds.
+         if (resultCallback)
+@@ -1711,7 +1734,7 @@ void Output::setOutputColor(qreal brightness,
+         brightnessCorrection = brightness;
+     }
+ 
+-    if (gammaSize == 0) {
++    if (!colorSupported) {
+         if (backlightApplied) {
+             targetConfig->setBrightness(brightness);
+             m_appliedBrightness = brightness;
+@@ -1726,6 +1749,32 @@ void Output::setOutputColor(qreal brightness,
+         return;
+     }
+ 
++    std::optional<OutputColor::Gains> matrixGains;
++    if (useColorMatrix) {
++        // The matrix carries the colour temperature. Brightness belongs to the
++        // backlight: fold it into the matrix only when the backlight could not
++        // deliver it (there is none, or the write failed). A backlight that
++        // landed within one step is left alone, so that moving the brightness
++        // slider does not reprogram the colour matrix on every step.
++        matrixGains = OutputColor::gains(colorTemperature,
++                                         backlightApplied ? 1.0 : brightnessCorrection);
++        // A color transform that is staged and not committed yet has to be
++        // replaced by this request, even if this one asks for what is on the
++        // output now; otherwise the older request would win.
++        const auto staged = extraState();
++        const bool colorTransformStaged =
++            staged && (staged->committed & WLR_OUTPUT_STATE_COLOR_TRANSFORM);
++        if (!colorTransformStaged
++            && OutputColor::sameGains(*matrixGains, m_appliedColorGains)) {
++            // The matrix on the output already has these gains (no matrix
++            // counts as the identity), so there is nothing to commit.
++            const auto result = finishColorCommit(targetConfig, true, brightness, colorTemperature);
++            if (resultCallback)
++                resultCallback(result);
++            return;
++        }
++    }
++
+     QVector<uint16_t> r(gammaSize);
+     QVector<uint16_t> g(gammaSize);
+     QVector<uint16_t> b(gammaSize);
+@@ -1750,12 +1799,22 @@ void Output::setOutputColor(qreal brightness,
+             resultCallback(CommitColorResult::Failed);
+         return;
+     }
+-    auto *tr = wlr_color_transform_init_lut_3x1d(gammaSize,
+-                                                   r.constData(),
+-                                                   g.constData(),
+-                                                   b.constData());
+-    if (!tr) {
+-        qCWarning(lcTlOutput) << "Failed to create color transform for lut_3x1d on output" << outputName;
++    // Identity gains need no matrix at all: committing no color transform
++    // clears the one on the output.
++    const bool clearColorTransform =
++        matrixGains && OutputColor::sameGains(*matrixGains, OutputColor::identityGains);
++    wlr_color_transform *tr = nullptr;
++    if (!matrixGains) {
++        tr = wlr_color_transform_init_lut_3x1d(gammaSize,
++                                               r.constData(),
++                                               g.constData(),
++                                               b.constData());
++    } else if (!clearColorTransform) {
++        tr = wlr_color_transform_init_matrix(OutputColor::toMatrix(*matrixGains).data());
++    }
++    if (!tr && !clearColorTransform) {
++        qCWarning(lcTlOutput) << "Failed to create color transform for"
++                              << (matrixGains ? "matrix" : "lut_3x1d") << "on output" << outputName;
+         if (resultCallback)
+             resultCallback(CommitColorResult::Failed);
+         return;
+@@ -1770,11 +1829,14 @@ void Output::setOutputColor(qreal brightness,
+     }
+     outputHelper->scheduleCommitJob(
+         [self = QPointer<Output>(this), target = QPointer<OutputConfig>(targetConfig),
+-         brightness, colorTemperature, newState, resultCallback = std::move(resultCallback)](
++         brightness, colorTemperature, matrixGains, newState,
++         resultCallback = std::move(resultCallback)](
+             bool success, WOutputHelper::ExtraState state, const wlr_output_state *) {
+             const auto result = self && target && state == newState
+                 ? self->finishColorCommit(target, success, brightness, colorTemperature)
+                 : CommitColorResult::Failed;
++            if (result == CommitColorResult::Success && matrixGains)
++                self->m_appliedColorGains = *matrixGains;
+             if (resultCallback)
+                 resultCallback(result);
+         },
+diff --git a/src/output/output.h b/src/output/output.h
+index 48cba60..a78bf47 100644
+--- a/src/output/output.h
++++ b/src/output/output.h
+@@ -4,6 +4,7 @@
+ 
+ #include "surface/surfacecontainer.h"
+ #include "backlight.h"
++#include "outputcolor.h"
+ 
+ #include <wglobal.h>
+ #include <woutput.h>
+@@ -283,6 +284,7 @@ private:
+     void setViewportRotation(WOutput::Transform transform);
+     CommitColorResult finishColorCommit(OutputConfig *target, bool success,
+                                         qreal brightness, uint32_t colorTemperature);
++    bool supportsColorMatrix();
+ 
+     std::optional<QPointF> calculateBasePosition(SurfaceWrapper *surface, const QPointF &dPos) const;
+     void unconstrainPopupSurface(SurfaceWrapper *surface);
+@@ -327,6 +329,10 @@ private:
+     // The negative / zero defaults mean "never applied".
+     qreal m_appliedBrightness = -1;
+     uint32_t m_appliedColorTemperature = 0;
++    // Outputs without a gamma LUT: gains of the colour matrix last committed.
++    // No matrix on the output is the same as the identity.
++    OutputColor::Gains m_appliedColorGains = OutputColor::identityGains;
++    bool m_colorMatrixSupported = false;
+ };
+ 
+ Q_DECLARE_OPAQUE_POINTER(WAYLIB_SERVER_NAMESPACE::WOutputItem *)
+diff --git a/src/output/outputcolor.h b/src/output/outputcolor.h
+new file mode 100644
+index 0000000..68ab9c7
+--- /dev/null
++++ b/src/output/outputcolor.h
+@@ -0,0 +1,73 @@
++// Copyright (C) 2026 aurora-silicon-dde contributors
++// SPDX-License-Identifier: Apache-2.0 OR LGPL-3.0-only OR GPL-2.0-only OR GPL-3.0-only
++
++#pragma once
++
++// Colour temperature and brightness of an output expressed as one gain per
++// channel. Header-only and free of compositor types, so that it can be unit
++// tested on its own.
++
++#include <algorithm>
++#include <array>
++#include <cmath>
++#include <cstddef>
++#include <cstdint>
++
++namespace OutputColor {
++
++// Red, green and blue gain, each within [0, 1].
++using Gains = std::array<double, 3>;
++
++inline constexpr Gains identityGains = { 1.0, 1.0, 1.0 };
++
++// Whether two sets of gains give the same picture. The tolerance is far below
++// one step of a 16-bit gamma ramp; it only absorbs floating-point noise.
++inline bool sameGains(const Gains &a, const Gains &b)
++{
++    for (std::size_t i = 0; i < a.size(); ++i) {
++        if (std::abs(a[i] - b[i]) > 1e-6)
++            return false;
++    }
++    return true;
++}
++
++inline void kelvinToRGB(double kelvin, double &r, double &g, double &b)
++{
++    kelvin = std::clamp(kelvin, 1000.0, 20000.0) / 100.0;
++
++    if (kelvin <= 66.0) r = 1.0;
++    else r = std::clamp(329.698727446 * std::pow(kelvin - 60.0, -0.1332047592) / 255.0, 0.0, 1.0);
++
++    if (kelvin <= 66.0)
++        g = std::clamp((99.4708025861 * std::log(kelvin) - 161.1195681661) / 255.0, 0.0, 1.0);
++    else
++        g = std::clamp(288.1221695283 * std::pow(kelvin - 60.0, -0.0755148492) / 255.0, 0.0, 1.0);
++
++    if (kelvin >= 66.0) b = 1.0;
++    else if (kelvin <= 19.0) b = 0.0;
++    else b = std::clamp((138.5177312231 * std::log(kelvin - 10.0) - 305.0447927307) / 255.0, 0.0, 1.0);
++}
++
++// Gains for a colour temperature in Kelvin and a brightness factor. These are
++// the factors the gamma LUT path multiplies each channel by.
++inline Gains gains(uint32_t colorTemperature, double brightness)
++{
++    double cr, cg, cb;
++    kelvinToRGB(static_cast<double>(colorTemperature), cr, cg, cb);
++    return { std::clamp(cr * brightness, 0.0, 1.0),
++             std::clamp(cg * brightness, 0.0, 1.0),
++             std::clamp(cb * brightness, 0.0, 1.0) };
++}
++
++// The gains as a row-major 3x3 colour matrix: out[i] = sum(m[3 * i + j] * in[j]).
++// A diagonal matrix scales each channel exactly like a linear gamma ramp does,
++// which makes it a drop-in replacement where the hardware has a colour matrix
++// (KMS "CTM") but no gamma LUT.
++inline std::array<float, 9> toMatrix(const Gains &gains)
++{
++    return { static_cast<float>(gains[0]), 0.0f, 0.0f,
++             0.0f, static_cast<float>(gains[1]), 0.0f,
++             0.0f, 0.0f, static_cast<float>(gains[2]) };
++}
++
++} // namespace OutputColor
+diff --git a/tests/CMakeLists.txt b/tests/CMakeLists.txt
+index 816514f..b74ace0 100644
+--- a/tests/CMakeLists.txt
++++ b/tests/CMakeLists.txt
+@@ -18,4 +18,5 @@ add_subdirectory(test_shortcut_normalization)
+ add_subdirectory(test_user_config_backend)
+ 
+ add_subdirectory(test_workspace_swipe)
++add_subdirectory(test_output_color)
+ add_subdirectory(test_input_scroll_focus)
+diff --git a/tests/test_output_color/CMakeLists.txt b/tests/test_output_color/CMakeLists.txt
+new file mode 100644
+index 0000000..92044b7
+--- /dev/null
++++ b/tests/test_output_color/CMakeLists.txt
+@@ -0,0 +1,24 @@
++find_package(Qt6 REQUIRED COMPONENTS Test)
++
++add_executable(test_output_color main.cpp)
++
++# outputcolor.h is header-only, so the test does not link the compositor.
++target_include_directories(test_output_color
++    PRIVATE
++        ${PROJECT_SOURCE_DIR}/src/output
++)
++
++target_link_libraries(test_output_color
++    PRIVATE
++        Qt::Test
++)
++
++add_test(NAME test_output_color COMMAND test_output_color)
++
++set_property(TEST test_output_color PROPERTY
++    ENVIRONMENT "QT_QPA_PLATFORM=offscreen"
++)
++
++set_property(TEST test_output_color PROPERTY
++    TIMEOUT 3
++)
+diff --git a/tests/test_output_color/main.cpp b/tests/test_output_color/main.cpp
+new file mode 100644
+index 0000000..4e57d2f
+--- /dev/null
++++ b/tests/test_output_color/main.cpp
+@@ -0,0 +1,148 @@
++// Copyright (C) 2026 aurora-silicon-dde contributors
++// SPDX-License-Identifier: Apache-2.0 OR LGPL-3.0-only OR GPL-2.0-only OR GPL-3.0-only
++
++#include "outputcolor.h"
++
++#include <QObject>
++#include <QTest>
++
++class OutputColorTest : public QObject
++{
++    Q_OBJECT
++
++private Q_SLOTS:
++    // The default colour temperature of an output (6600 K in the DConfig
++    // schema) is the neutral point of the approximation and must leave the
++    // picture untouched, otherwise outputs that take a colour matrix would
++    // get one the moment they appear.
++    void defaultTemperatureIsIdentity()
++    {
++        QCOMPARE(OutputColor::gains(6600, 1.0), OutputColor::identityGains);
++    }
++
++    // Above the neutral point the white turns cool: red drops, blue stays.
++    void coolTemperatureLowersRed()
++    {
++        const auto gains = OutputColor::gains(9000, 1.0);
++        QVERIFY(gains[0] < 1.0);
++        QVERIFY(gains[1] < 1.0);
++        QVERIFY(gains[0] < gains[1]);
++        QCOMPARE(gains[2], 1.0);
++    }
++
++    // A warm white keeps red and lowers green, and blue more than green.
++    void warmTemperatureLowersGreenAndBlue_data()
++    {
++        QTest::addColumn<uint>("kelvin");
++        QTest::newRow("5000 K") << 5000u;
++        QTest::newRow("4000 K") << 4000u;
++        QTest::newRow("2700 K") << 2700u;
++        QTest::newRow("1900 K") << 1900u;
++    }
++
++    void warmTemperatureLowersGreenAndBlue()
++    {
++        QFETCH(uint, kelvin);
++        const auto gains = OutputColor::gains(kelvin, 1.0);
++        QCOMPARE(gains[0], 1.0);
++        QVERIFY(gains[1] < 1.0);
++        QVERIFY(gains[2] < gains[1]);
++        QVERIFY(gains[2] >= 0.0);
++    }
++
++    // The warmer the white, the lower the green and blue gains.
++    void gainsFollowTemperature()
++    {
++        auto previous = OutputColor::gains(6600, 1.0);
++        for (uint kelvin = 6000; kelvin >= 1000; kelvin -= 500) {
++            const auto gains = OutputColor::gains(kelvin, 1.0);
++            QVERIFY2(gains[1] < previous[1], qPrintable(QString::number(kelvin)));
++            QVERIFY2(gains[2] <= previous[2], qPrintable(QString::number(kelvin)));
++            previous = gains;
++        }
++    }
++
++    // Reference values of the approximation at 4000 K.
++    void referenceValues()
++    {
++        const auto gains = OutputColor::gains(4000, 1.0);
++        QCOMPARE(gains[0], 1.0);
++        QVERIFY(qAbs(gains[1] - 0.8071) < 0.0005);
++        QVERIFY(qAbs(gains[2] - 0.6513) < 0.0005);
++    }
++
++    // Brightness scales all three gains, and the result stays within [0, 1].
++    void brightnessScalesGains()
++    {
++        const auto full = OutputColor::gains(4000, 1.0);
++        const auto half = OutputColor::gains(4000, 0.5);
++        for (int i = 0; i < 3; ++i)
++            QCOMPARE(half[i], full[i] * 0.5);
++
++        QCOMPARE(OutputColor::gains(6600, 0.0), (OutputColor::Gains{ 0.0, 0.0, 0.0 }));
++        QCOMPARE(OutputColor::gains(6600, 2.0), OutputColor::identityGains);
++        QCOMPARE(OutputColor::gains(6600, -1.0), (OutputColor::Gains{ 0.0, 0.0, 0.0 }));
++    }
++
++    // Out of range temperatures are clamped rather than extrapolated.
++    void temperatureIsClamped()
++    {
++        QVERIFY(OutputColor::sameGains(OutputColor::gains(0, 1.0),
++                                       OutputColor::gains(1000, 1.0)));
++        QVERIFY(OutputColor::sameGains(OutputColor::gains(100000, 1.0),
++                                       OutputColor::gains(20000, 1.0)));
++    }
++
++    // Gains are compared with a tolerance that hides rounding noise but not
++    // a visible change: 6500 K is already a different white than 6600 K.
++    void sameGainsTolerance()
++    {
++        const OutputColor::Gains gains = { 1.0, 0.8, 0.6 };
++        QVERIFY(OutputColor::sameGains(gains, gains));
++        QVERIFY(OutputColor::sameGains(gains, { 1.0, 0.8 + 1e-9, 0.6 - 1e-9 }));
++        QVERIFY(!OutputColor::sameGains(gains, { 1.0, 0.8, 0.6001 }));
++        QVERIFY(!OutputColor::sameGains(OutputColor::gains(6500, 1.0),
++                                        OutputColor::identityGains));
++    }
++
++    // The matrix is diagonal, row-major, and carries the gains in R, G, B order.
++    void matrixIsDiagonal()
++    {
++        const OutputColor::Gains gains = { 1.0, 0.75, 0.5 };
++        const auto matrix = OutputColor::toMatrix(gains);
++        for (int row = 0; row < 3; ++row) {
++            for (int column = 0; column < 3; ++column) {
++                const float expected = row == column ? static_cast<float>(gains[row]) : 0.0f;
++                QCOMPARE(matrix[3 * row + column], expected);
++            }
++        }
++    }
++
++    void identityMatrix()
++    {
++        const std::array<float, 9> identity = { 1.0f, 0.0f, 0.0f,
++                                                0.0f, 1.0f, 0.0f,
++                                                0.0f, 0.0f, 1.0f };
++        QCOMPARE(OutputColor::toMatrix(OutputColor::identityGains), identity);
++    }
++
++    // The matrix has to do to a pixel what the gamma ramp of the LUT path
++    // does: ramp[i] = i / (size - 1) * gain.
++    void matrixMatchesGammaRamp()
++    {
++        const auto gains = OutputColor::gains(3500, 0.8);
++        const auto matrix = OutputColor::toMatrix(gains);
++        const int size = 256;
++        for (int i = 0; i < size; ++i) {
++            const double in = static_cast<double>(i) / (size - 1);
++            for (int channel = 0; channel < 3; ++channel) {
++                const double ramp = std::clamp(in * gains[channel], 0.0, 1.0);
++                const double viaMatrix = matrix[3 * channel + channel] * in;
++                QVERIFY(qAbs(ramp - viaMatrix) < 1e-6);
++            }
++        }
++    }
++};
++
++QTEST_GUILESS_MAIN(OutputColorTest)
++#include "main.moc"

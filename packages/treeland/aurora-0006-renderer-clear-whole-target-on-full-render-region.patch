@@ -1,0 +1,434 @@
+From: aurora-silicon-dde <noreply@invalid>
+Date: Sat, 26 Dec 2026 09:32:03 -0300
+Subject: [PATCH] renderer: clear the whole target when the render region is
+ full
+
+With damage tracking in its default mode a preserved render target is
+not cleared by the load operation of the render pass. WSGBatchRenderer
+clears the render region with a quad instead, and for a full render
+region it limited that clear to the viewport rect.
+
+The viewport does not always cover the target. The buffer of an output
+layer is rounded up to whole pixels while its viewport is rounded down:
+a cursor item of 27.43 x 27.43 on an output at 125% gets a 35 x 35
+buffer and a 34 x 34 viewport. The rect was also given to QRhiScissor
+unchanged, while the QRhiViewport built from the same rect has its Y
+measured from the other edge, so the two are one row apart as soon as
+the viewport is shorter than the target. The last column of the buffer
+and its first and last rows were never cleared. A buffer that comes
+fresh from the swapchain has undefined contents there, and the row that
+is inside the viewport had the cursor blended over it again on every
+render.
+
+The cursor image is loaded for the largest output scale, so on any
+output with a smaller scale the cursor item has such a size. Where the
+cursor is composited in software this showed as lines around it: on an
+Apple M1 Max, whose CRTCs have no cursor plane, the uncleared pixels are
+opaque magenta, and an external display at 125% next to the internal
+panel at 175% draws a magenta outline on the top, right and bottom of
+the cursor, with GLES2 and with Vulkan.
+
+Clear the whole target, with a viewport that spans it, when the render
+region is full. A partial render region keeps its damage scissors.
+
+The new test moves a fully transparent cursor, whose size is not a
+whole number of pixels, between two positions of a headless output and
+compares what the output shows around them. It runs on pixman and, when
+there is a DRM render node, on GLES2 and Vulkan, where it fails without
+this change.
+---
+ tests/CMakeLists.txt                          |   1 +
+ tests/test_cursor_output_scale/CMakeLists.txt |  25 ++
+ tests/test_cursor_output_scale/main.cpp       | 265 ++++++++++++++++++
+ .../qtquick/scenegraph/wsgbatchrenderer.cpp   |  40 ++-
+ 4 files changed, 324 insertions(+), 7 deletions(-)
+ create mode 100644 tests/test_cursor_output_scale/CMakeLists.txt
+ create mode 100644 tests/test_cursor_output_scale/main.cpp
+
+diff --git a/tests/CMakeLists.txt b/tests/CMakeLists.txt
+index 816514f..c584fe0 100644
+--- a/tests/CMakeLists.txt
++++ b/tests/CMakeLists.txt
+@@ -11,6 +11,7 @@ add_subdirectory(test_placement)
+ add_subdirectory(test_placement_tracker)
+ add_subdirectory(test_output_startup)
+ add_subdirectory(test_cursor_center)
++add_subdirectory(test_cursor_output_scale)
+ 
+ add_subdirectory(test_animation_switches)
+ add_subdirectory(test_effect_levels)
+diff --git a/tests/test_cursor_output_scale/CMakeLists.txt b/tests/test_cursor_output_scale/CMakeLists.txt
+new file mode 100644
+index 0000000..447de9b
+--- /dev/null
++++ b/tests/test_cursor_output_scale/CMakeLists.txt
+@@ -0,0 +1,25 @@
++# SPDX-License-Identifier: Apache-2.0 OR LGPL-3.0-only OR GPL-2.0-only OR GPL-3.0-only
++
++include("../HeadlessIntegrationTest.cmake")
++
++# Two headless outputs with different scale factors. A cursor composited in
++# software must not leave pixels that nothing drew around it.
++treeland_add_headless_integration_test(
++    NAME test_cursor_output_scale
++    SOURCES main.cpp
++    HEADLESS_OUTPUTS 2
++    TIMEOUT 120
++)
++
++# The uncleared pixels only exist in the RHI render path, so the same binary
++# also runs on the GPU renderers. It exits with 77 without a DRM render node.
++get_test_property(test_cursor_output_scale ENVIRONMENT cursor_output_scale_env)
++foreach(renderer gles2 vulkan)
++    add_test(NAME test_cursor_output_scale_${renderer} COMMAND test_cursor_output_scale)
++    set_tests_properties(test_cursor_output_scale_${renderer} PROPERTIES
++        ENVIRONMENT "${cursor_output_scale_env};WLR_RENDERER=${renderer}"
++        ENVIRONMENT_MODIFICATION "QT_NO_XDG_DESKTOP_PORTAL=set:1"
++        SKIP_RETURN_CODE 77
++        TIMEOUT 120
++    )
++endforeach()
+diff --git a/tests/test_cursor_output_scale/main.cpp b/tests/test_cursor_output_scale/main.cpp
+new file mode 100644
+index 0000000..abd7bc3
+--- /dev/null
++++ b/tests/test_cursor_output_scale/main.cpp
+@@ -0,0 +1,265 @@
++// Copyright (C) 2026 UnionTech Software Technology Co., Ltd.
++// SPDX-License-Identifier: Apache-2.0 OR LGPL-3.0-only OR GPL-2.0-only OR GPL-3.0-only
++#include "core/rootsurfacecontainer.h"
++#include "core/treeland.h"
++#include "core/waylandserver.h"
++#include "dconfig/dconfigmanager.h"
++#include "output/output.h"
++#include "test-dconfig-service.h"
++#include "test-environment.h"
++
++#include <QtTest>
++#include <wcursor.h>
++#include <woutput.h>
++#include <woutputitem.h>
++#include <wquickcursor.h>
++#include <wrenderhelper.h>
++
++#include <wlr_all.h>
++#include <drm_fourcc.h>
++
++#include <QDir>
++#include <QPixmap>
++
++#include <cstdio>
++
++namespace {
++
++// Keeps the buffer of the last commit of an output, to read back what the
++// output shows: the primary buffer with the software cursor composited in.
++class CommitGrabber
++{
++public:
++    explicit CommitGrabber(wlr_output *output)
++    {
++        m_listener.notify = [](wl_listener *listener, void *data) {
++            CommitGrabber *self = wl_container_of(listener, self, m_listener);
++            auto *event = static_cast<wlr_output_event_commit *>(data);
++            if (!(event->state->committed & WLR_OUTPUT_STATE_BUFFER) || !event->state->buffer)
++                return;
++            if (self->m_last)
++                wlr_buffer_unlock(self->m_last);
++            self->m_last = wlr_buffer_lock(event->state->buffer);
++            ++self->m_commits;
++        };
++        wl_signal_add(&output->events.commit, &m_listener);
++    }
++
++    ~CommitGrabber()
++    {
++        wl_list_remove(&m_listener.link);
++        if (m_last)
++            wlr_buffer_unlock(m_last);
++    }
++
++    int commits() const { return m_commits; }
++
++    QImage image(wlr_renderer *renderer) const
++    {
++        if (!m_last)
++            return {};
++        wlr_texture *texture = wlr_texture_from_buffer(renderer, m_last);
++        if (!texture)
++            return {};
++        QImage result(m_last->width, m_last->height, QImage::Format_ARGB32_Premultiplied);
++        result.fill(Qt::transparent);
++        const wlr_texture_read_pixels_options options = {
++            .data = result.bits(),
++            .format = DRM_FORMAT_ARGB8888,
++            .stride = uint32_t(result.bytesPerLine()),
++            .dst_x = 0,
++            .dst_y = 0,
++            .src_box = {},
++        };
++        const bool ok = wlr_texture_read_pixels(texture, &options);
++        wlr_texture_destroy(texture);
++        return ok ? result : QImage();
++    }
++
++private:
++    wl_listener m_listener;
++    wlr_buffer *m_last = nullptr;
++    int m_commits = 0;
++};
++
++// The GPU variants of this test need a DRM render node.
++bool gpuRendererUnavailable()
++{
++    const QByteArray renderer = qgetenv("WLR_RENDERER");
++    if (renderer != "gles2" && renderer != "vulkan")
++        return false;
++    const QStringList nodes = QDir(QStringLiteral("/dev/dri"))
++                                  .entryList({ QStringLiteral("renderD*") },
++                                             QDir::AllEntries | QDir::System);
++    if (nodes.isEmpty())
++        return true;
++    return renderer == "vulkan" && !WRenderHelper::hasVulkanSupport();
++}
++
++} // namespace
++
++// Every output has its own cursor item, drawn into that output's cursor layer
++// at that output's scale. These checks run the production WaylandServer on a
++// headless backend with two outputs (WLR_HEADLESS_OUTPUTS=2, see
++// CMakeLists.txt) set to different scale factors.
++class CursorOutputScaleTest : public QObject
++{
++    Q_OBJECT
++
++private Q_SLOTS:
++    void initTestCase()
++    {
++        m_root = WaylandServer::instance()->rootSurfaceContainer();
++        QVERIFY(m_root);
++        QTRY_VERIFY_WITH_TIMEOUT(m_root->outputs().size() == 2, 20s);
++        m_first = m_root->outputs().at(0);
++        m_second = m_root->outputs().at(1);
++        QTRY_VERIFY_WITH_TIMEOUT(!m_first->geometry().isEmpty()
++                                     && !m_second->geometry().isEmpty(),
++                                 20s);
++    }
++
++    // The cursor layer buffer is rounded up to whole pixels, so it can be
++    // larger than the area the cursor item is drawn into. A fully transparent
++    // cursor must not change a single pixel of the output, wherever it is.
++    void softwareCursorLeavesNoUndrawnPixels()
++    {
++        setScale(m_first, 1.75f);
++        setScale(m_second, 1.25f);
++
++        wlr_output *handle = m_second->output()->handle();
++        // The headless backend accepts any cursor plane; composite instead.
++        wlr_output_lock_software_cursors(handle, true);
++        const auto unlock = qScopeGuard([handle] {
++            wlr_output_lock_software_cursors(handle, false);
++        });
++
++        QPixmap blank(32, 32);
++        blank.fill(Qt::transparent);
++        m_root->cursor()->setCursor(QCursor(blank, 0, 0));
++        const auto restoreCursor = qScopeGuard([this] {
++            m_root->cursor()->setCursor(QCursor(Qt::ArrowCursor));
++        });
++
++        WQuickCursor *item = cursorItem(m_second);
++        QVERIFY(item);
++        // 27.4 * 1.25 is 34.25 pixels: the layer buffer is 35 pixels and the
++        // item covers only a part of its last row and column. A cursor image
++        // whose theme size is not a multiple of the scale, or a client cursor
++        // surface, ends up with such a size on its own.
++        item->setSize(QSizeF(27.4, 27.4));
++        const auto restoreSize = qScopeGuard([item] {
++            item->resetWidth();
++            item->resetHeight();
++        });
++
++        CommitGrabber grabber(handle);
++        const QRectF geometry = m_second->geometry();
++        const QPointF positions[] = {
++            geometry.center() - QPointF(120.3, 60.7),
++            geometry.center() + QPointF(120.3, 60.7),
++        };
++        QImage frames[2];
++        for (int i = 0; i < 2; ++i) {
++            const int before = grabber.commits();
++            m_root->cursor()->setPosition(positions[i]);
++            QTRY_VERIFY_WITH_TIMEOUT(grabber.commits() > before, 5s);
++            // Let the output settle on the frame that has the cursor here.
++            QTest::qWait(300);
++            frames[i] = grabber.image(handle->renderer);
++            QVERIFY2(!frames[i].isNull(), "could not read back the committed output buffer");
++        }
++        QCOMPARE(frames[0].size(), frames[1].size());
++
++        // Compare what the output shows around each position with and without
++        // the cursor there.
++        for (const QPointF &position : positions) {
++            const QPointF local = (position - geometry.topLeft()) * m_second->output()->scale();
++            const QRect area = QRect(local.toPoint() - QPoint(48, 48), QSize(96, 96))
++                                   .intersected(frames[0].rect());
++            QVERIFY(!area.isEmpty());
++            int different = 0;
++            QPoint firstDifference;
++            for (int y = area.top(); y <= area.bottom(); ++y) {
++                for (int x = area.left(); x <= area.right(); ++x) {
++                    if (frames[0].pixel(x, y) == frames[1].pixel(x, y))
++                        continue;
++                    if (different++ == 0)
++                        firstDifference = QPoint(x, y);
++                }
++            }
++            QVERIFY2(different == 0,
++                     qPrintable(QStringLiteral("a transparent cursor changed %1 pixels, first at "
++                                               "%2,%3: #%4 with the cursor at one position, #%5 "
++                                               "at the other")
++                                    .arg(different)
++                                    .arg(firstDifference.x())
++                                    .arg(firstDifference.y())
++                                    .arg(frames[0].pixel(firstDifference), 8, 16, QLatin1Char('0'))
++                                    .arg(frames[1].pixel(firstDifference), 8, 16,
++                                         QLatin1Char('0'))));
++        }
++    }
++
++private:
++    static void setScale(Output *output, float scale)
++    {
++        // The entry point of the output menu of the compositor.
++        WaylandServer::instance()->setOutputScale(output->output(), scale);
++        QTRY_COMPARE_WITH_TIMEOUT(output->output()->scale(), scale, 5s);
++    }
++
++    static WQuickCursor *cursorItem(Output *output)
++    {
++        const auto items = output->outputItem()->cursorItems();
++        for (QQuickItem *item : items) {
++            if (auto *cursor = qobject_cast<WQuickCursor *>(item))
++                return cursor;
++        }
++        return nullptr;
++    }
++
++    RootSurfaceContainer *m_root = nullptr;
++    Output *m_first = nullptr;
++    Output *m_second = nullptr;
++};
++
++int main(int argc, char *argv[])
++{
++    if (gpuRendererUnavailable()) {
++        std::fprintf(stderr, "no DRM render node for WLR_RENDERER=%s, skipping\n",
++                     qgetenv("WLR_RENDERER").constData());
++        return 77;
++    }
++
++    // The headless outputs only exist once the backend starts, and a stale QML
++    // disk cache would make the test load plugin QML from an older build.
++    qputenv("QML_DISABLE_DISK_CACHE", "1");
++    qputenv("TREELAND_DISABLE_WALLPAPER", "1");
++    TestEnvironment::quietLogging();
++
++    TestDConfigService dconfigService;
++    auto *application = TestEnvironment::startServices(argc, argv, dconfigService);
++    if (!application)
++        return 1;
++    if (!TestEnvironment::registerServices()) {
++        dconfigService.stop();
++        return 1;
++    }
++
++    DConfigManager dConfigManager(application);
++    Treeland::Treeland treeland;
++
++    if (!TestEnvironment::waitForWaylandServer()) {
++        dconfigService.stop();
++        return 1;
++    }
++
++    CursorOutputScaleTest test;
++    const int result = QTest::qExec(&test, argc, argv);
++    dconfigService.stop();
++    std::fflush(nullptr);
++    std::_Exit(result);
++}
++
++#include "main.moc"
+diff --git a/waylib/src/server/qtquick/scenegraph/wsgbatchrenderer.cpp b/waylib/src/server/qtquick/scenegraph/wsgbatchrenderer.cpp
+index 015618b..4d4a12b 100644
+--- a/waylib/src/server/qtquick/scenegraph/wsgbatchrenderer.cpp
++++ b/waylib/src/server/qtquick/scenegraph/wsgbatchrenderer.cpp
+@@ -1259,6 +1259,9 @@ struct Renderer::DamageTree
+     // A preserved render target still needs its damaged area cleared before
+     // drawing, including when renderRegion covers the whole target.
+     bool damageClearEnabled = false;
++    // The render region is the whole target: the clear covers every pixel of
++    // the attachment instead of the damage scissors.
++    bool damageClearWholeTarget = false;
+     QRhiRenderTarget *scissorTarget = nullptr;
+     QVector<QRect> nativeScissors;
+     WPixmanRegion sceneScissors;
+@@ -5749,6 +5752,14 @@ void Renderer::prepareRenderPass(RenderPassContext *ctx)
+         m_damageTree->damageClearEnabled =
+             isOutputPass && preservesColor
+             && (fullRenderRegion || m_damageTree->scissorEnabled);
++        // The viewport can be smaller than the target: a layer buffer is
++        // rounded up to whole pixels while its viewport is rounded down.
++        // Pixels outside the viewport are never drawn, so a clear limited to
++        // the viewport would leave them with whatever the preserved buffer
++        // held, which for a new buffer is undefined. A full render region
++        // clears the whole attachment, like the load-op clear this replaces.
++        m_damageTree->damageClearWholeTarget =
++            m_damageTree->damageClearEnabled && fullRenderRegion;
+     }
+     m_gstate.usesScissor = (m_damageTree && m_damageTree->scissorEnabled)
+         || !m_nestedScissors.isEmpty();
+@@ -6010,21 +6021,36 @@ void Renderer::renderDamageClear(QRhiCommandBuffer *cb)
+ 
+     // Replace the damaged pixels before blending translucent content over
+     // them; the rest of the preserved attachment still holds valid pixels.
+-    cb->setViewport(m_pstate.viewport);
++    const QRect target = deviceRect();
++    const bool wholeTarget = m_damageTree->damageClearWholeTarget
++        && target.width() > 0 && target.height() > 0;
++    // The quad fills the viewport, so clearing the whole target needs a
++    // viewport that spans it. The target rect is the same in either Y
++    // direction, unlike a viewport-relative scissor.
++    cb->setViewport(wholeTarget
++                        ? QRhiViewport(0, 0, target.width(), target.height(),
++                                       VIEWPORT_MIN_DEPTH, VIEWPORT_MAX_DEPTH)
++                        : m_pstate.viewport);
+     cb->setGraphicsPipeline(m_damageClear.ps);
+     cb->setShaderResources(m_damageClear.srb);
+     QRhiCommandBuffer::VertexInput vin[] = { { m_damageClear.vbuf, 0 } };
+     cb->setVertexInput(0, 1, vin);
+-    for (const QRect &r : std::as_const(m_damageTree->nativeScissors)) {
+-        if (r.width() <= 0 || r.height() <= 0)
+-            continue;
+-        cb->setScissor(QRhiScissor(r.x(), r.y(), r.width(), r.height()));
++    if (wholeTarget) {
++        cb->setScissor(QRhiScissor(0, 0, target.width(), target.height()));
+         cb->draw(4);
++    } else {
++        for (const QRect &r : std::as_const(m_damageTree->nativeScissors)) {
++            if (r.width() <= 0 || r.height() <= 0)
++                continue;
++            cb->setScissor(QRhiScissor(r.x(), r.y(), r.width(), r.height()));
++            cb->draw(4);
++        }
+     }
+ 
+     // The clear never touches the tracked shader/pipeline state, but it does
+-    // leave a scissor and viewport recorded.
+-    m_pstate.viewportSet = true;
++    // leave a scissor and viewport recorded. After a whole-target clear the
++    // recorded viewport is not the scene's, so the next batch sets it again.
++    m_pstate.viewportSet = !wholeTarget;
+     m_pstate.scissorSet = true;
+ }
+ 

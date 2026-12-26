@@ -1,0 +1,58 @@
+From: aurora-silicon-dde <noreply@invalid>
+Date: Fri, 25 Dec 2026 18:33:56 -0300
+Subject: [PATCH] backlight: fix the single backlight heuristic for the
+ internal panel
+
+Backlight::createForOutput() falls back to "the only backlight device
+belongs to eDP-1" when no device matches the connector id. The
+directory listing used QDir::NoDot, which still returns "..", so a
+system with one backlight device was counted as having two and the
+fallback never matched.
+
+Without a backlight the output has no way to change the brightness of
+a panel that has no gamma LUT either. That is the case on Apple Silicon
+laptops, where apple-panel-bl is a child of the display coprocessor and
+has no connector_id.
+
+List the directory with QDir::NoDotAndDotDot.
+---
+ src/output/backlight.cpp | 11 +++++++++--
+ 1 file changed, 9 insertions(+), 2 deletions(-)
+
+diff --git a/src/output/backlight.cpp b/src/output/backlight.cpp
+index c3a934f..96c97c4 100644
+--- a/src/output/backlight.cpp
++++ b/src/output/backlight.cpp
+@@ -65,14 +65,18 @@ Backlight* Backlight::createForOutput(WOutput* output)
+ {
+     // query backlight driver through drm connector id
+     if (wlr_output_is_drm(output->handle())) {
+-        QDirIterator backlightIter("/sys/class/backlight", QDir::Dirs | QDir::NoDot);
++        // Skip both "." and "..": counting ".." as a backlight device made
++        // the single backlight heuristic below never match.
++        QDirIterator backlightIter("/sys/class/backlight", QDir::Dirs | QDir::NoDotAndDotDot);
+         uint connectorId = wlr_drm_connector_get_id(output->handle());
+         QString dirname;
++        QString onlyBacklight;
+         uint backlightCount = 0;
+         while (backlightIter.hasNext()) {
+             backlightCount++;
+             backlightIter.next();
+             dirname = backlightIter.fileName();
++            onlyBacklight = dirname;
+             auto idFile = QFile("/sys/class/backlight/" + dirname + "/device/connector_id");
+             if (!idFile.exists() || !idFile.open(QIODevice::ReadOnly))
+                 continue;
+@@ -86,8 +90,11 @@ Backlight* Backlight::createForOutput(WOutput* output)
+         }
+ 
+         // heuristic: map the only backlight driver to internal panel
++        // This is the only way to find the backlight where it is not a
++        // child of the connector and has no connector_id, as on Apple
++        // Silicon laptops (apple-panel-bl belongs to the display coprocessor).
+         if (output->name() == "eDP-1" && backlightCount == 1) {
+-            return new Backlight(dirname);
++            return new Backlight(onlyBacklight);
+         }
+     }
+     return nullptr;

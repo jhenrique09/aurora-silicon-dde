@@ -1,0 +1,1001 @@
+From: aurora-silicon-dde <noreply@invalid>
+Date: Sat, 26 Dec 2026 12:00:00 -0300
+Subject: [PATCH] output: add a transient white point next to the color
+ temperature
+
+The color temperature of an output is the night light setting: one value
+that treeland_output_picture_control_v2 sets, that is saved in the output
+configuration and reported back to every client. A second source of color
+adjustment, such as a service that follows an ambient light sensor which
+reports the color of the light, has nowhere to go. Writing through the
+picture control would overwrite the value the user chose, save its own
+value on every step of a fade and move the slider in the Control Center.
+
+Add a second input, the white point, and show the warmer of the two:
+
+- OutputColor::effectiveTemperature() is the lower of the color
+  temperature and the white point, or the color temperature when no white
+  point is set. Output::setOutputColor() computes the gains from it, for
+  the gamma LUT and for the color matrix alike, and keeps saving and
+  reporting the color temperature itself. A white point can therefore only
+  make an output warmer, and it never reaches the output configuration.
+- Output::setWhitePoint() re-evaluates what is shown. A color request that
+  is staged and not committed yet is carried on, so that a white point
+  step between a request and its commit does not undo the request.
+  Outputs with neither a gamma LUT nor a color matrix are left alone.
+- The white point belongs to the session. SessionOutputChannel keeps it
+  while the session is in the background and puts it on the outputs when
+  the session is activated; OutputManager hands it to outputs that appear
+  later.
+- treeland_output_white_point_manager_v1 is the protocol: set_temperature,
+  unset, and a state event that tells the client whether any output takes
+  the white point into account. The white point goes away with the object
+  that set it, so a client that dies leaves no tint behind. The XML is
+  carried here until treeland-protocols has it.
+
+Tests: effectiveTemperature() in test_output_color, and a protocol test on
+the headless backend (state events, the value held for the outputs, last
+request wins, removal with the owning object, the range error).
+---
+  src/core/surfaceprotocolcontroller.cpp                          |   2 +
+  src/modules/CMakeLists.txt                                      |   1 +
+  src/modules/output-white-point/CMakeLists.txt                   |  15 +++
+  src/modules/output-white-point/outputwhitepoint.cpp             | 118 ++++++++++++++++++++++++
+  src/modules/output-white-point/outputwhitepoint.h               |  37 ++++++++
+  .../treeland-output-white-point-unstable-v1.xml                 | 108 ++++++++++++++++++++++
+  src/output/output.cpp                                           |  79 ++++++++++++++--
+  src/output/output.h                                             |  22 ++++-
+  src/output/outputcolor.h                                        |   9 ++
+  src/output/outputmanager.cpp                                    |  23 ++++-
+  src/output/outputmanager.h                                      |   7 ++
+  src/session/sessionoutputchannel.cpp                            |   9 ++
+  src/session/sessionoutputchannel.h                              |   4 +
+  src/session/sessionoutputmanager.cpp                            |   5 +
+  src/session/sessionoutputmanager.h                              |   1 +
+  tests/protocols/CMakeLists.txt                                  |   1 +
+  tests/protocols/treeland-output-white-point-v1/CMakeLists.txt   |   6 ++
+  tests/protocols/treeland-output-white-point-v1/setup.cpp        |  38 ++++++++
+  .../treeland-output-white-point-v1.c                            | 137 ++++++++++++++++++++++++++++
+  tests/test_output_color/main.cpp                                |  16 ++++
+  20 files changed, 628 insertions(+), 10 deletions(-)
+
+diff --git a/src/core/surfaceprotocolcontroller.cpp b/src/core/surfaceprotocolcontroller.cpp
+index 755711e..464f7b0 100644
+--- a/src/core/surfaceprotocolcontroller.cpp
++++ b/src/core/surfaceprotocolcontroller.cpp
+@@ -11,6 +11,7 @@
+ #include "session/sessionprotocols.h"
+ #include "input/inputmanager.h"
+ #include "modules/output-manager/outputmanagement.h"
++#include "modules/output-white-point/outputwhitepoint.h"
+ #include "modules/wine-window-management/winewindowmanagement.h"
+ #include "modules/wine-window-state/winewindowstate.h"
+ #include "wallpaper/wallpapermanager.h"
+@@ -148,6 +149,7 @@ void SurfaceProtocolController::initializeSession(Session *session)
+     connect(wallpaperProtocol, &TreelandWallpaperManagerInterfaceV1::wallpaperCreated,
+             session->wallpaperManager(), &WallpaperManager::onWallpaperAdded);
+     session->attachInterface(new OutputManagerV2(session));
++    session->attachInterface(new OutputWhitePointManagerV1(session));
+     session->attachInterface(new WineWindowManager);
+     session->attachInterface(new WineWindowStateManager);
+     m_server->shellHandler()->registerSession(session);
+diff --git a/src/modules/CMakeLists.txt b/src/modules/CMakeLists.txt
+index 9b4d506..e1c76b4 100644
+--- a/src/modules/CMakeLists.txt
++++ b/src/modules/CMakeLists.txt
+@@ -26,6 +26,7 @@ link_libraries(
+ 
+ add_subdirectory(foreign-toplevel)
+ add_subdirectory(output-manager)
++add_subdirectory(output-white-point)
+ add_subdirectory(personalization)
+ add_subdirectory(decoration)
+ add_subdirectory(appearance)
+diff --git a/src/modules/output-white-point/CMakeLists.txt b/src/modules/output-white-point/CMakeLists.txt
+new file mode 100644
+index 0000000..15943df
+--- /dev/null
++++ b/src/modules/output-white-point/CMakeLists.txt
+@@ -0,0 +1,15 @@
++# The protocol XML lives here until treeland-protocols carries it.
++waylib_generate_qtwayland_server_protocol(libtreeland
++    PROTOCOL ${CMAKE_CURRENT_SOURCE_DIR}/treeland-output-white-point-unstable-v1.xml
++    BASENAME treeland-output-white-point-unstable-v1
++)
++
++impl_treeland(
++    NAME
++        module_outputwhitepoint
++    SOURCE
++        ${CMAKE_SOURCE_DIR}/src/modules/output-white-point/outputwhitepoint.h
++        ${CMAKE_SOURCE_DIR}/src/modules/output-white-point/outputwhitepoint.cpp
++    INCLUDE
++        $<BUILD_INTERFACE:${CMAKE_CURRENT_BINARY_DIR}>
++)
+diff --git a/src/modules/output-white-point/outputwhitepoint.cpp b/src/modules/output-white-point/outputwhitepoint.cpp
+new file mode 100644
+index 0000000..164cf9e
+--- /dev/null
++++ b/src/modules/output-white-point/outputwhitepoint.cpp
+@@ -0,0 +1,118 @@
++// Copyright (C) 2026 aurora-silicon-dde contributors
++// SPDX-License-Identifier: Apache-2.0 OR LGPL-3.0-only OR GPL-2.0-only OR GPL-3.0-only
++
++#include "qwayland-server-treeland-output-white-point-unstable-v1.h"
++
++#include "outputwhitepoint.h"
++#include "session/session.h"
++#include "session/sessionoutputmanager.h"
++
++#include <QHash>
++
++#include <wayland-server-core.h>
++
++class OutputWhitePointManagerV1Private
++    : public QtWaylandServer::treeland_output_white_point_manager_v1
++{
++public:
++    explicit OutputWhitePointManagerV1Private(OutputWhitePointManagerV1 *_q)
++        : q(_q)
++    {
++    }
++
++    wl_global *global() const { return m_global; }
++
++    OutputWhitePointManagerV1 *q;
++
++protected:
++    void destroy_resource(Resource *resource) override;
++    void destroy(Resource *resource) override;
++    void set_temperature(Resource *resource, uint32_t temperature) override;
++    void unset(Resource *resource) override;
++
++private:
++    void apply(Resource *resource, uint32_t temperature);
++
++    // The object the white point of the session was last set through. The
++    // white point goes away with it.
++    Resource *m_owner = nullptr;
++    // Last state event sent on each object; absent until the first one.
++    QHash<Resource *, uint32_t> m_reported;
++};
++
++void OutputWhitePointManagerV1Private::apply(Resource *resource, uint32_t temperature)
++{
++    const bool applied = q->session()->outputManager()->setWhitePoint(temperature);
++    m_owner = temperature != 0 ? resource : nullptr;
++
++    const uint32_t state = temperature == 0 ? state_unset
++        : applied ? state_applied : state_unsupported;
++    const auto reported = m_reported.constFind(resource);
++    if (reported == m_reported.cend() || *reported != state) {
++        m_reported.insert(resource, state);
++        send_state(resource->handle, state);
++    }
++}
++
++void OutputWhitePointManagerV1Private::destroy_resource(Resource *resource)
++{
++    m_reported.remove(resource);
++    if (m_owner != resource)
++        return;
++    m_owner = nullptr;
++    // The session and its output manager are torn down before the protocol
++    // objects of the last clients are.
++    if (auto *session = q->session(); session && session->outputManager())
++        session->outputManager()->setWhitePoint(0);
++}
++
++void OutputWhitePointManagerV1Private::destroy(Resource *resource)
++{
++    wl_resource_destroy(resource->handle);
++}
++
++void OutputWhitePointManagerV1Private::set_temperature(Resource *resource, uint32_t temperature)
++{
++    if (temperature < 1000 || temperature > 20000) {
++        wl_resource_post_error(resource->handle,
++                               error_invalid_temperature,
++                               "White point must be between 1000K and 20000K");
++        return;
++    }
++    apply(resource, temperature);
++}
++
++void OutputWhitePointManagerV1Private::unset(Resource *resource)
++{
++    apply(resource, 0);
++}
++
++OutputWhitePointManagerV1::OutputWhitePointManagerV1(Session *session)
++    : SessionComponent(session)
++    , d(new OutputWhitePointManagerV1Private(this))
++{
++}
++
++OutputWhitePointManagerV1::~OutputWhitePointManagerV1()
++{
++}
++
++void OutputWhitePointManagerV1::create(WServer *server)
++{
++    d->init(server->handle(), InterfaceVersion);
++}
++
++void OutputWhitePointManagerV1::destroy([[maybe_unused]] WServer *server)
++{
++    d->globalRemove();
++}
++
++wl_global *OutputWhitePointManagerV1::global() const
++{
++    return d->global();
++}
++
++QByteArrayView OutputWhitePointManagerV1::interfaceName() const
++{
++    return d->interfaceName();
++}
+diff --git a/src/modules/output-white-point/outputwhitepoint.h b/src/modules/output-white-point/outputwhitepoint.h
+new file mode 100644
+index 0000000..9911aca
+--- /dev/null
++++ b/src/modules/output-white-point/outputwhitepoint.h
+@@ -0,0 +1,37 @@
++// Copyright (C) 2026 aurora-silicon-dde contributors
++// SPDX-License-Identifier: Apache-2.0 OR LGPL-3.0-only OR GPL-2.0-only OR GPL-3.0-only
++
++#pragma once
++
++#include <wserver.h>
++#include "session/sessioncomponent.h"
++
++#include <memory>
++
++WAYLIB_SERVER_USE_NAMESPACE
++
++class OutputWhitePointManagerV1Private;
++
++// treeland_output_white_point_manager_v1: a transient white point for all
++// outputs of the session, shown together with the color temperature of each
++// output (the warmer of the two wins).
++class OutputWhitePointManagerV1
++    : public SessionComponent
++    , public WServerInterface
++{
++    Q_OBJECT
++public:
++    explicit OutputWhitePointManagerV1(Session *session);
++    ~OutputWhitePointManagerV1() override;
++    static constexpr int InterfaceVersion = 1;
++
++    QByteArrayView interfaceName() const override;
++
++protected:
++    void create(WServer *server) override;
++    void destroy(WServer *server) override;
++    wl_global *global() const override;
++
++private:
++    std::unique_ptr<OutputWhitePointManagerV1Private> d;
++};
+diff --git a/src/modules/output-white-point/treeland-output-white-point-unstable-v1.xml b/src/modules/output-white-point/treeland-output-white-point-unstable-v1.xml
+new file mode 100644
+index 0000000..c1b3ddd
+--- /dev/null
++++ b/src/modules/output-white-point/treeland-output-white-point-unstable-v1.xml
+@@ -0,0 +1,108 @@
++<?xml version="1.0" encoding="UTF-8"?>
++<protocol name="treeland_output_white_point_unstable_v1">
++    <copyright><![CDATA[
++    SPDX-FileCopyrightText: 2026 aurora-silicon-dde contributors
++    SPDX-License-Identifier: MIT
++    ]]></copyright>
++
++    <description summary="transient white point of the outputs">
++        Warning! The protocol described in this file is not fully
++        stable. Backward-incompatible changes should be avoided but
++        are not guaranteed; any backward-incompatible change must bump
++        the version number in the protocol and interface names and
++        reset the interface version.
++
++        This protocol lets a client that follows a sensor, such as an ambient
++        light sensor that reports the colour of the light, move the white
++        point of the outputs without touching the color temperature the user
++        chose.
++
++        The color temperature of treeland_output_picture_control_v2 is a
++        persistent, per-output setting (night light). The white point of this
++        protocol is a second, transient value. The compositor shows the warmer
++        (lower) of the two on each output, so the white point never makes an
++        output cooler than its color temperature asks for. The white point is
++        never stored, is never reported by
++        treeland_output_picture_control_v2.color_temperature, and goes away
++        with the object that set it.
++
++        The terms "must", "must not", "should", and "may" in this document are
++        to be interpreted as described in RFC 2119.
++    </description>
++
++    <interface name="treeland_output_white_point_manager_v1" version="1">
++        <description summary="white point of all outputs">
++            A global that sets one white point for all outputs of the session.
++
++            There is one white point per session. When several clients bind
++            this interface, the most recent set_temperature or unset request
++            wins.
++        </description>
++
++        <enum name="error">
++            <entry name="invalid_temperature" value="0"
++                summary="the temperature is outside the valid range [1000, 20000]" />
++        </enum>
++
++        <enum name="state">
++            <description summary="what became of the white point">
++                The state of the white point of the session, as seen by this
++                object.
++            </description>
++            <entry name="unset" value="0"
++                summary="no white point is set" />
++            <entry name="applied" value="1"
++                summary="at least one output takes the white point into account" />
++            <entry name="unsupported" value="2"
++                summary="a white point is set, but no output can adjust its colors, or the session is not active" />
++        </enum>
++
++        <request name="destroy" type="destructor">
++            <description summary="destroy the white point manager object">
++                Destroy the object. If the white point of the session was last
++                set through this object, it is removed, as if unset had been
++                sent. This also happens when the client disconnects, so a
++                client that goes away never leaves a tint behind.
++            </description>
++        </request>
++
++        <request name="set_temperature">
++            <description summary="set the white point">
++                Set the white point of all outputs, as a color temperature in
++                Kelvin on the same scale as
++                treeland_output_picture_control_v2.set_color_temperature. It
++                takes effect immediately; there is no commit.
++
++                On each output the compositor applies the lower of this value
++                and the color temperature of the output. Outputs that cannot
++                adjust their colors ignore it. Outputs that appear later take
++                it over.
++
++                Valid range is [1000, 20000] Kelvin. A value outside this
++                range is rejected with the invalid_temperature protocol error.
++
++                Clients that fade the white point should not send more than a
++                few tens of requests per second.
++            </description>
++            <arg name="temperature" type="uint"
++                summary="white point as a color temperature in Kelvin, in the range [1000, 20000]" />
++        </request>
++
++        <request name="unset">
++            <description summary="remove the white point">
++                Remove the white point of the session. Every output goes back
++                to its own color temperature.
++            </description>
++        </request>
++
++        <event name="state">
++            <description summary="state of the white point">
++                Sent in response to set_temperature and unset whenever the
++                state differs from the one this object reported last, and
++                once after the first of these requests. A client can use it
++                to tell whether its requests have any effect.
++            </description>
++            <arg name="state" type="uint" enum="state" />
++        </event>
++    </interface>
++</protocol>
+diff --git a/src/output/output.cpp b/src/output/output.cpp
+index 2d1e0a0..b11d530 100644
+--- a/src/output/output.cpp
++++ b/src/output/output.cpp
+@@ -703,6 +703,12 @@ bool Output::setPoweredOn(bool on, wlr_output_mode *mode)
+     }
+ 
+     qCInfo(lcTlOutput) << "Powered" << (on ? "on" : "off") << "output" << native->name();
++    // The white point may have moved while the panel was off.
++    if (on && m_appliedColorTemperature != 0
++        && OutputColor::effectiveTemperature(m_appliedColorTemperature, m_whitePoint)
++            != m_shownColorTemperature) {
++        setWhitePoint(m_whitePoint);
++    }
+     return true;
+ }
+ 
+@@ -1683,6 +1689,10 @@ void Output::setOutputColor(qreal brightness,
+ 
+     brightness = qBound(0.0, brightness, 1.0);
+     colorTemperature = std::clamp(colorTemperature, 1000u, 20000u);
++    // What the hardware gets: a white point can only make the output warmer.
++    // config() and the protocol keep seeing colorTemperature itself.
++    const uint32_t shownColorTemperature =
++        OutputColor::effectiveTemperature(colorTemperature, m_whitePoint);
+ 
+     const size_t gammaSize = wlr_output_get_gamma_size(native->handle());
+     // Without a gamma LUT the same per-channel gains go to the colour matrix.
+@@ -1712,7 +1722,8 @@ void Output::setOutputColor(qreal brightness,
+     const bool colorTemperatureUnchanged =
+         !colorTemperatureRequested
+         || (m_appliedColorTemperature != 0
+-            && colorTemperature == m_appliedColorTemperature);
++            && colorTemperature == m_appliedColorTemperature
++            && shownColorTemperature == m_shownColorTemperature);
+     if (brightnessUnchanged && colorTemperatureUnchanged) {
+         if (resultCallback)
+             resultCallback(CommitColorResult::Success);
+@@ -1758,7 +1769,7 @@ void Output::setOutputColor(qreal brightness,
+         // deliver it (there is none, or the write failed). A backlight that
+         // landed within one step is left alone, so that moving the brightness
+         // slider does not reprogram the colour matrix on every step.
+-        matrixGains = OutputColor::gains(colorTemperature,
++        matrixGains = OutputColor::gains(shownColorTemperature,
+                                          backlightApplied ? 1.0 : brightnessCorrection);
+         // A color transform that is staged and not committed yet has to be
+         // replaced by this request, even if this one asks for what is on the
+@@ -1770,7 +1781,8 @@ void Output::setOutputColor(qreal brightness,
+             && OutputColor::sameGains(*matrixGains, m_appliedColorGains)) {
+             // The matrix on the output already has these gains (no matrix
+             // counts as the identity), so there is nothing to commit.
+-            const auto result = finishColorCommit(targetConfig, true, brightness, colorTemperature);
++            const auto result = finishColorCommit(targetConfig, true, brightness,
++                                                  colorTemperature, shownColorTemperature);
+             if (resultCallback)
+                 resultCallback(result);
+             return;
+@@ -1781,7 +1793,7 @@ void Output::setOutputColor(qreal brightness,
+     QVector<uint16_t> g(gammaSize);
+     QVector<uint16_t> b(gammaSize);
+ 
+-    generateGammaLUT(colorTemperature,
++    generateGammaLUT(shownColorTemperature,
+                      brightnessCorrection,
+                      gammaSize,
+                      r,
+@@ -1829,13 +1841,23 @@ void Output::setOutputColor(qreal brightness,
+             resultCallback(CommitColorResult::Failed);
+         return;
+     }
++    m_pendingBrightness = brightness;
++    m_pendingColorTemperature = colorTemperature;
+     outputHelper->scheduleCommitJob(
+         [self = QPointer<Output>(this), target = QPointer<OutputConfig>(targetConfig),
+-         brightness, colorTemperature, matrixGains, newState,
++         brightness, colorTemperature, shownColorTemperature, matrixGains, newState,
+          resultCallback = std::move(resultCallback)](
+             bool success, WOutputHelper::ExtraState state, const wlr_output_state *) {
+-            const auto result = self && target && state == newState
+-                ? self->finishColorCommit(target, success, brightness, colorTemperature)
++            // A newer request has taken over the staged state, and with it the
++            // pending values; this one only reports its failure.
++            const bool current = self && state == newState;
++            if (current) {
++                self->m_pendingBrightness = -1;
++                self->m_pendingColorTemperature = 0;
++            }
++            const auto result = current && target
++                ? self->finishColorCommit(target, success, brightness, colorTemperature,
++                                          shownColorTemperature)
+                 : CommitColorResult::Failed;
+             if (result == CommitColorResult::Success && matrixGains)
+                 self->m_appliedColorGains = *matrixGains;
+@@ -1846,8 +1868,48 @@ void Output::setOutputColor(qreal brightness,
+     renderWindow->update(viewport);
+ }
+ 
++bool Output::setWhitePoint(uint32_t temperature, bool apply)
++{
++    m_whitePoint = temperature;
++
++    auto *native = output();
++    auto *outputConfig = config();
++    if (!native || !outputConfig)
++        return false;
++    // A panel that is switched off (DPMS) has no CRTC to program and keeps
++    // the value for setPoweredOn(). It can show it if it ever showed a colour
++    // temperature.
++    if (!native->handle()->enabled)
++        return m_appliedColorTemperature != 0;
++    // Same test as applyOutputColorConfig(): without a gamma LUT and without
++    // a colour matrix there is nothing a white point could change, and
++    // setOutputColor() would only log a warning for every step of a fade.
++    if (wlr_output_get_gamma_size(native->handle()) == 0 && !supportsColorMatrix())
++        return false;
++    // Before the configuration is there, applyOutputColorConfig() is still to
++    // come and takes the white point along.
++    if (!apply || !configurationReady(outputConfig))
++        return true;
++
++    // Asking for the colour temperature the output already has re-evaluates
++    // what is shown without changing what is saved. A request that is staged
++    // and not committed yet is carried on rather than undone; once nothing is
++    // staged any more (committed, failed or rejected), config() is current.
++    const auto staged = extraState();
++    if (!staged || !(staged->committed & WLR_OUTPUT_STATE_COLOR_TRANSFORM)) {
++        m_pendingBrightness = -1;
++        m_pendingColorTemperature = 0;
++    }
++    setOutputColor(m_pendingBrightness,
++                   m_pendingColorTemperature != 0
++                       ? m_pendingColorTemperature
++                       : static_cast<uint32_t>(outputConfig->colorTemperature()));
++    return true;
++}
++
+ Output::CommitColorResult Output::finishColorCommit(OutputConfig *target, bool success,
+-                                                    qreal brightness, uint32_t colorTemperature)
++                                                    qreal brightness, uint32_t colorTemperature,
++                                                    uint32_t shownColorTemperature)
+ {
+     if (!output())
+         return CommitColorResult::Failed;
+@@ -1864,5 +1926,6 @@ Output::CommitColorResult Output::finishColorCommit(OutputConfig *target, bool s
+     target->setColorTemperature(colorTemperature);
+     m_appliedBrightness = brightness;
+     m_appliedColorTemperature = colorTemperature;
++    m_shownColorTemperature = shownColorTemperature;
+     return CommitColorResult::Success;
+ }
+diff --git a/src/output/output.h b/src/output/output.h
+index b05ad0e..260b317 100644
+--- a/src/output/output.h
++++ b/src/output/output.h
+@@ -211,6 +211,15 @@ public Q_SLOTS:
+                         uint32_t colorTemperature,
+                         std::function<void(CommitColorResult)> resultCallback = nullptr);
+ 
++public:
++    // A transient white point in Kelvin, shown together with the colour
++    // temperature of the output (see OutputColor::effectiveTemperature()); 0
++    // removes it. It is not part of the output configuration and is never
++    // saved. Returns whether the output can adjust its colours at all. With
++    // apply set to false the value is only remembered for the next
++    // setOutputColor().
++    bool setWhitePoint(uint32_t temperature, bool apply = true);
++
+ private:
+     friend class SurfaceWrapper;
+     friend class SessionOutput;
+@@ -284,7 +293,8 @@ private:
+     // rotated at scanout, so the viewport carries the opposing rotation.
+     void setViewportRotation(WOutput::Transform transform);
+     CommitColorResult finishColorCommit(OutputConfig *target, bool success,
+-                                        qreal brightness, uint32_t colorTemperature);
++                                        qreal brightness, uint32_t colorTemperature,
++                                        uint32_t shownColorTemperature);
+     bool supportsColorMatrix();
+ 
+     std::optional<QPointF> calculateBasePosition(SurfaceWrapper *surface, const QPointF &dPos) const;
+@@ -330,6 +340,16 @@ private:
+     // The negative / zero defaults mean "never applied".
+     qreal m_appliedBrightness = -1;
+     uint32_t m_appliedColorTemperature = 0;
++    // The colour temperature the hardware shows: m_appliedColorTemperature
++    // unless a warmer white point is set.
++    uint32_t m_shownColorTemperature = 0;
++    uint32_t m_whitePoint = 0;
++    // Brightness and colour temperature of a setOutputColor() request that is
++    // staged and not committed yet. A white point change that arrives in
++    // between has to carry them on, or it would put back the values the
++    // request is replacing. Negative / zero: no request in flight.
++    qreal m_pendingBrightness = -1;
++    uint32_t m_pendingColorTemperature = 0;
+     // Outputs without a gamma LUT: gains of the colour matrix last committed.
+     // No matrix on the output is the same as the identity.
+     OutputColor::Gains m_appliedColorGains = OutputColor::identityGains;
+diff --git a/src/output/outputcolor.h b/src/output/outputcolor.h
+index 68ab9c7..84ee511 100644
+--- a/src/output/outputcolor.h
++++ b/src/output/outputcolor.h
+@@ -48,6 +48,15 @@ inline void kelvinToRGB(double kelvin, double &r, double &g, double &b)
+     else b = std::clamp((138.5177312231 * std::log(kelvin - 10.0) - 305.0447927307) / 255.0, 0.0, 1.0);
+ }
+ 
++// The colour temperature an output shows when a white point is set next to its
++// own colour temperature: the warmer (lower) of the two, so that a white point
++// never makes the output cooler than its colour temperature asks for. A white
++// point of 0 means that none is set.
++inline uint32_t effectiveTemperature(uint32_t colorTemperature, uint32_t whitePoint)
++{
++    return whitePoint != 0 ? std::min(colorTemperature, whitePoint) : colorTemperature;
++}
++
+ // Gains for a colour temperature in Kelvin and a brightness factor. These are
+ // the factors the gamma LUT path multiplies each channel by.
+ inline Gains gains(uint32_t colorTemperature, double brightness)
+diff --git a/src/output/outputmanager.cpp b/src/output/outputmanager.cpp
+index 95fa7e4..6150835 100644
+--- a/src/output/outputmanager.cpp
++++ b/src/output/outputmanager.cpp
+@@ -317,6 +317,24 @@ void OutputManager::selectSession(Session *session)
+     m_session = session;
+ }
+ 
++bool OutputManager::setWhitePoint(uint32_t temperature)
++{
++    m_whitePoint = temperature;
++    bool applied = false;
++    for (auto *output : std::as_const(m_outputs)) {
++        // Copies show what their source renders and get no colour
++        // configuration of their own (see restoreOutputConfig()).
++        if (!output || !output->isSource())
++            continue;
++        // An output that is not part of the desktop only remembers the value.
++        if (output->isActive())
++            applied |= output->setWhitePoint(temperature);
++        else
++            output->setWhitePoint(temperature, false);
++    }
++    return applied;
++}
++
+ void OutputManager::setScale(WOutput *target, qreal scale)
+ {
+     auto *output = outputFor(target);
+@@ -1423,10 +1441,13 @@ void OutputManager::restoreOutputConfig(WAYLIB_SERVER_NAMESPACE::WOutput *output
+         return;
+     }
+ 
+-    auto finalizeOutput = qScopeGuard([guardedOutput] {
++    auto finalizeOutput = qScopeGuard([this, guardedOutput] {
+         if (!guardedOutput || !guardedOutput->isActive()) {
+             return;
+         }
++        // A new output takes over the white point of the session; the colour
++        // configuration below applies it together with the saved values.
++        guardedOutput->setWhitePoint(m_whitePoint, false);
+         guardedOutput->applyOutputColorConfig();
+     });
+ 
+diff --git a/src/output/outputmanager.h b/src/output/outputmanager.h
+index 770deae..8663ece 100644
+--- a/src/output/outputmanager.h
++++ b/src/output/outputmanager.h
+@@ -94,6 +94,8 @@ public:
+     Output *outputAtCursor() const;
+     void setPrimaryOutput(Output *output, bool updateDconfig = false);
+     const QList<Output *> &outputs() const;
++    // The transient white point the outputs currently carry, 0 if none.
++    uint32_t whitePoint() const { return m_whitePoint; }
+     QList<WAYLIB_SERVER_NAMESPACE::WOutputState> committedOutputStates() const;
+     void requestAdditionalOutputs();
+     void applyMode(Mode mode);
+@@ -123,6 +125,10 @@ private Q_SLOTS:
+ private:
+     friend class SessionOutputChannel;
+     void selectSession(Session *session);
++    // The transient white point of the active session, for every output that
++    // exists now or appears later; 0 removes it. Returns whether at least one
++    // output takes it into account.
++    bool setWhitePoint(uint32_t temperature);
+     void setScale(WAYLIB_SERVER_NAMESPACE::WOutput *output, qreal scale);
+     void testOrApplyConfiguration(WAYLIB_SERVER_NAMESPACE::WOutputManagerV1 *protocol,
+                                   wlr_output_configuration_v1 *config, bool onlyTest);
+@@ -253,6 +259,7 @@ private:
+     QHash<QString, OutputGroupMemberInfo> m_groupMembership;
+     QString m_mirrorDelegatedPrimaryId;
+     QList<Output *> m_outputs;
++    uint32_t m_whitePoint = 0;
+     // Outputs whose mode list changed and whose mode was not reviewed yet, and
+     // the preferred mode each output had at its last review.
+     QSet<WAYLIB_SERVER_NAMESPACE::WOutput *> m_changedModeLists;
+diff --git a/src/session/sessionoutputchannel.cpp b/src/session/sessionoutputchannel.cpp
+index 2e428c6..c91d693 100644
+--- a/src/session/sessionoutputchannel.cpp
++++ b/src/session/sessionoutputchannel.cpp
+@@ -15,6 +15,9 @@ SessionOutputChannel::SessionOutputChannel(Session *session, OutputManager *hard
+ void SessionOutputChannel::activate()
+ {
+     m_hardware->selectSession(session());
++    // Replaces the white point of the session that had the outputs before,
++    // with none unless a client of this session has set one.
++    m_hardware->setWhitePoint(m_whitePoint);
+     Q_EMIT connected();
+ }
+ 
+@@ -42,6 +45,12 @@ void SessionOutputChannel::applyColor(Output *output, qreal brightness, uint32_t
+     output->setOutputColor(brightness, temperature, std::move(completed));
+ }
+ 
++bool SessionOutputChannel::setWhitePoint(uint32_t temperature)
++{
++    m_whitePoint = temperature;
++    return isActive() && m_hardware->setWhitePoint(temperature);
++}
++
+ void SessionOutputChannel::configure(WAYLIB_SERVER_NAMESPACE::WOutputManagerV1 *protocol,
+                                     wlr_output_configuration_v1 *configuration, bool onlyTest)
+ {
+diff --git a/src/session/sessionoutputchannel.h b/src/session/sessionoutputchannel.h
+index df8fe4a..4b85c86 100644
+--- a/src/session/sessionoutputchannel.h
++++ b/src/session/sessionoutputchannel.h
+@@ -28,6 +28,9 @@ public:
+     void setPrimary(Output *output);
+     void applyColor(Output *output, qreal brightness, uint32_t temperature,
+                     std::function<void(Output::CommitColorResult)> completed);
++    // The white point belongs to the session: it is kept while the session is
++    // in the background and put back when it is activated.
++    bool setWhitePoint(uint32_t temperature);
+     void configure(WAYLIB_SERVER_NAMESPACE::WOutputManagerV1 *protocol,
+                    wlr_output_configuration_v1 *configuration, bool onlyTest);
+ 
+@@ -39,4 +42,5 @@ protected:
+ 
+ private:
+     OutputManager *const m_hardware = nullptr;
++    uint32_t m_whitePoint = 0;
+ };
+diff --git a/src/session/sessionoutputmanager.cpp b/src/session/sessionoutputmanager.cpp
+index 5788ef1..7979f5d 100644
+--- a/src/session/sessionoutputmanager.cpp
++++ b/src/session/sessionoutputmanager.cpp
+@@ -169,6 +169,11 @@ void SessionOutputManager::applyColor(Output *output, qreal brightness, uint32_t
+     m_channel->applyColor(output, brightness, temperature, std::move(completed));
+ }
+ 
++bool SessionOutputManager::setWhitePoint(uint32_t temperature)
++{
++    return m_channel->setWhitePoint(temperature);
++}
++
+ void SessionOutputManager::publishConfiguration()
+ {
+     // Physical heads emit their changes separately. Do not advertise a
+diff --git a/src/session/sessionoutputmanager.h b/src/session/sessionoutputmanager.h
+index 9579d0e..d57d7cf 100644
+--- a/src/session/sessionoutputmanager.h
++++ b/src/session/sessionoutputmanager.h
+@@ -97,6 +97,7 @@ public:
+     void setPrimaryOutput(const QString &name);
+     void applyColor(Output *output, qreal brightness, uint32_t temperature,
+                     std::function<void(Output::CommitColorResult)> completed);
++    bool setWhitePoint(uint32_t temperature);
+ 
+ Q_SIGNALS:
+     void desktopGeometryChanged();
+diff --git a/tests/protocols/CMakeLists.txt b/tests/protocols/CMakeLists.txt
+index bff47fe..20b7b4f 100644
+--- a/tests/protocols/CMakeLists.txt
++++ b/tests/protocols/CMakeLists.txt
+@@ -54,6 +54,7 @@ endif()
+ add_subdirectory(treeland-keyboard-state-notify-unstable-v1)
+ add_subdirectory(treeland-layer-shell-extension-unstable-v1)
+ add_subdirectory(treeland-output-manager-v2)
++add_subdirectory(treeland-output-white-point-v1)
+ add_subdirectory(treeland-prelaunch-splash-v2)
+ add_subdirectory(treeland-prelaunch-splash-desktop-v2)
+ add_subdirectory(treeland-screensaver-v2)
+diff --git a/tests/protocols/treeland-output-white-point-v1/CMakeLists.txt b/tests/protocols/treeland-output-white-point-v1/CMakeLists.txt
+new file mode 100644
+index 0000000..41593d1
+--- /dev/null
++++ b/tests/protocols/treeland-output-white-point-v1/CMakeLists.txt
+@@ -0,0 +1,6 @@
++treeland_add_protocol_test(
++    NAME treeland_output_white_point_v1
++    XML "${PROJECT_SOURCE_DIR}/src/modules/output-white-point/treeland-output-white-point-unstable-v1.xml"
++    SETUP "${CMAKE_CURRENT_SOURCE_DIR}/setup.cpp"
++    CLIENT "${CMAKE_CURRENT_SOURCE_DIR}/treeland-output-white-point-v1.c"
++)
+diff --git a/tests/protocols/treeland-output-white-point-v1/setup.cpp b/tests/protocols/treeland-output-white-point-v1/setup.cpp
+new file mode 100644
+index 0000000..b780148
+--- /dev/null
++++ b/tests/protocols/treeland-output-white-point-v1/setup.cpp
+@@ -0,0 +1,38 @@
++// Copyright (C) 2026 aurora-silicon-dde contributors
++// SPDX-License-Identifier: Apache-2.0 OR LGPL-3.0-only OR GPL-2.0-only OR GPL-3.0-only
++#include "modules/output-white-point/outputwhitepoint.h"
++#include "server-bridge.h"
++#include "core/waylandserver.h"
++#include "core/rootsurfacecontainer.h"
++#include "output/output.h"
++#include "output/outputmanager.h"
++
++#include <woutput.h>
++#include <wserver.h>
++
++WAYLIB_SERVER_USE_NAMESPACE
++
++void protocol_test_setup(WaylandServer *server)
++{
++    // The white point is applied per output, so there has to be one.
++    add_headless_output(server->backend(), false);
++    Q_ASSERT(find_server_interface<OutputWhitePointManagerV1>(server));
++}
++
++extern "C" bool protocol_test_ready(WaylandServer *server)
++{
++    auto *root = server->rootSurfaceContainer();
++    if (!root || !server->outputHardware() || !root->primaryOutput())
++        return false;
++    for (Output *output : root->outputs()) {
++        if (!output || !output->output() || !output->isActive())
++            return false;
++    }
++    return true;
++}
++
++// The white point the output hardware of the compositor currently holds.
++extern "C" void protocol_test_read_white_point(void *data)
++{
++    *static_cast<unsigned *>(data) = WaylandServer::instance()->outputHardware()->whitePoint();
++}
+diff --git a/tests/protocols/treeland-output-white-point-v1/treeland-output-white-point-v1.c b/tests/protocols/treeland-output-white-point-v1/treeland-output-white-point-v1.c
+new file mode 100644
+index 0000000..e55fbbc
+--- /dev/null
++++ b/tests/protocols/treeland-output-white-point-v1/treeland-output-white-point-v1.c
+@@ -0,0 +1,137 @@
++// Copyright (C) 2026 aurora-silicon-dde contributors
++// SPDX-License-Identifier: Apache-2.0 OR LGPL-3.0-only OR GPL-2.0-only OR GPL-3.0-only
++#include "client-connection.h"
++#include "server-bridge-api.h"
++#include "treeland-output-white-point-unstable-v1-client-protocol.h"
++
++#include <errno.h>
++
++int protocol_test_run(const char *socket_name);
++void protocol_test_read_white_point(void *data);
++
++#define MANAGER "treeland_output_white_point_manager_v1"
++
++struct state_log {
++    int count;
++    uint32_t last;
++};
++
++static void manager_state(void *data, struct treeland_output_white_point_manager_v1 *manager,
++                          uint32_t state)
++{
++    (void)manager;
++    struct state_log *log = data;
++    log->count++;
++    log->last = state;
++}
++
++static const struct treeland_output_white_point_manager_v1_listener manager_listener = {
++    .state = manager_state,
++};
++
++static unsigned server_white_point(void)
++{
++    unsigned value = ~0u;
++    invoke_on_server_thread(protocol_test_read_white_point, &value);
++    return value;
++}
++
++int protocol_test_run(const char *socket_name)
++{
++    struct client_connection connection;
++    struct treeland_output_white_point_manager_v1 *first = NULL;
++    struct treeland_output_white_point_manager_v1 *second = NULL;
++    struct state_log first_log = { 0 };
++    struct state_log second_log = { 0 };
++    int failed = 1;
++
++    if (!client_connect(&connection, socket_name)) {
++        TEST_ERROR("failed to connect\n");
++        return 1;
++    }
++    first = client_bind(&connection, MANAGER,
++                        &treeland_output_white_point_manager_v1_interface, 1);
++    second = client_bind(&connection, MANAGER,
++                         &treeland_output_white_point_manager_v1_interface, 1);
++    if (!TEST_CHECK(first != NULL) || !TEST_CHECK(second != NULL))
++        goto cleanup;
++    treeland_output_white_point_manager_v1_add_listener(first, &manager_listener, &first_log);
++    treeland_output_white_point_manager_v1_add_listener(second, &manager_listener, &second_log);
++
++    /* Binding alone says and changes nothing. */
++    wl_display_roundtrip(connection.display);
++    if (!TEST_CHECK(first_log.count == 0) || !TEST_CHECK(server_white_point() == 0))
++        goto cleanup;
++
++    /* The headless outputs have no gamma LUT and no colour matrix: the value
++     * is held for the session, and the client is told it has no effect. */
++    treeland_output_white_point_manager_v1_set_temperature(first, 5000);
++    wl_display_roundtrip(connection.display);
++    if (!TEST_CHECK(first_log.count == 1)
++        || !TEST_CHECK(first_log.last
++                       == TREELAND_OUTPUT_WHITE_POINT_MANAGER_V1_STATE_UNSUPPORTED)
++        || !TEST_CHECK(server_white_point() == 5000))
++        goto cleanup;
++
++    /* The steps of a fade do not repeat the state. */
++    treeland_output_white_point_manager_v1_set_temperature(first, 5200);
++    wl_display_roundtrip(connection.display);
++    if (!TEST_CHECK(first_log.count == 1) || !TEST_CHECK(server_white_point() == 5200))
++        goto cleanup;
++
++    treeland_output_white_point_manager_v1_unset(first);
++    wl_display_roundtrip(connection.display);
++    if (!TEST_CHECK(first_log.count == 2)
++        || !TEST_CHECK(first_log.last == TREELAND_OUTPUT_WHITE_POINT_MANAGER_V1_STATE_UNSET)
++        || !TEST_CHECK(server_white_point() == 0))
++        goto cleanup;
++
++    /* The most recent request wins, and the white point goes away with the
++     * object that set it, not with any other. */
++    treeland_output_white_point_manager_v1_set_temperature(first, 5400);
++    treeland_output_white_point_manager_v1_set_temperature(second, 6000);
++    wl_display_roundtrip(connection.display);
++    if (!TEST_CHECK(second_log.count == 1) || !TEST_CHECK(server_white_point() == 6000))
++        goto cleanup;
++    treeland_output_white_point_manager_v1_destroy(first);
++    first = NULL;
++    wl_display_roundtrip(connection.display);
++    if (!TEST_CHECK(server_white_point() == 6000))
++        goto cleanup;
++    treeland_output_white_point_manager_v1_destroy(second);
++    second = NULL;
++    wl_display_roundtrip(connection.display);
++    if (!TEST_CHECK(server_white_point() == 0))
++        goto cleanup;
++
++    /* Out of range is a protocol error and sets nothing. */
++    first = client_bind(&connection, MANAGER,
++                        &treeland_output_white_point_manager_v1_interface, 1);
++    if (!TEST_CHECK(first != NULL))
++        goto cleanup;
++    treeland_output_white_point_manager_v1_set_temperature(first, 500);
++    wl_display_roundtrip(connection.display);
++    {
++        const struct wl_interface *interface = NULL;
++        uint32_t id = 0;
++        if (!TEST_CHECK(wl_display_get_error(connection.display) == EPROTO))
++            goto cleanup;
++        const uint32_t code = wl_display_get_protocol_error(connection.display, &interface, &id);
++        if (!TEST_CHECK(interface == &treeland_output_white_point_manager_v1_interface)
++            || !TEST_CHECK(code
++                           == TREELAND_OUTPUT_WHITE_POINT_MANAGER_V1_ERROR_INVALID_TEMPERATURE)
++            || !TEST_CHECK(server_white_point() == 0))
++            goto cleanup;
++    }
++    first = NULL; /* the connection is gone */
++
++    failed = 0;
++
++cleanup:
++    if (first && !wl_display_get_error(connection.display))
++        treeland_output_white_point_manager_v1_destroy(first);
++    if (second && !wl_display_get_error(connection.display))
++        treeland_output_white_point_manager_v1_destroy(second);
++    client_disconnect(&connection);
++    return failed;
++}
+diff --git a/tests/test_output_color/main.cpp b/tests/test_output_color/main.cpp
+index 4e57d2f..d9bf552 100644
+--- a/tests/test_output_color/main.cpp
++++ b/tests/test_output_color/main.cpp
+@@ -93,6 +93,22 @@ private Q_SLOTS:
+                                        OutputColor::gains(20000, 1.0)));
+     }
+ 
++    // A white point can only make an output warmer than its own colour
++    // temperature, and 0 means that there is none.
++    void whitePointNeverCools()
++    {
++        QCOMPARE(OutputColor::effectiveTemperature(6600, 0), 6600u);
++        QCOMPARE(OutputColor::effectiveTemperature(3500, 0), 3500u);
++        QCOMPARE(OutputColor::effectiveTemperature(6600, 5600), 5600u);
++        QCOMPARE(OutputColor::effectiveTemperature(3500, 5600), 3500u);
++        QCOMPARE(OutputColor::effectiveTemperature(5600, 5600), 5600u);
++        QCOMPARE(OutputColor::effectiveTemperature(6500, 9000), 6500u);
++        // The neutral white point leaves the picture alone.
++        QVERIFY(OutputColor::sameGains(
++            OutputColor::gains(OutputColor::effectiveTemperature(6600, 6600), 1.0),
++            OutputColor::identityGains));
++    }
++
+     // Gains are compared with a tolerance that hides rounding noise but not
+     // a visible change: 6500 K is already a different white than 6600 K.
+     void sameGainsTolerance()

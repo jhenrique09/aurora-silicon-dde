@@ -1,0 +1,68 @@
+From: aurora-silicon-dde <noreply@invalid>
+Date: Fri, 25 Dec 2026 23:57:37 -0300
+Subject: [PATCH] seat: map the XF86Info keysym to Qt::Key_Info
+
+WSeat converts keysyms with QXkbCommon::keysymToQtKey(). Qt has
+Qt::Key_Info, and QKeySequence names it "Info", but its keysym table has
+no entry for XF86Info, the keysym of evdev KEY_INFO. The key reached the
+compositor as key 0, so a shortcut bound to "Info" never matched and a
+shortcut capture rejected the key.
+
+KEY_INFO is one of the two keys the trackpad driver of Apple Silicon
+laptops can be set to emit on a deep click.
+
+Map the keysym by hand when Qt returns no key. Clients are not affected:
+they receive the raw key code and their own keymap.
+
+The desktop shortcut test binds "Info" and presses KEY_INFO on the
+virtual keyboard.
+---
+ .../treeland-shortcut-manager-desktop-v3.c    | 19 +++++++++++++++++++
+ waylib/src/server/kernel/wseat.cpp            |  4 ++++
+ 2 files changed, 23 insertions(+)
+
+diff --git a/tests/protocols/treeland-shortcut-manager-desktop-v3/treeland-shortcut-manager-desktop-v3.c b/tests/protocols/treeland-shortcut-manager-desktop-v3/treeland-shortcut-manager-desktop-v3.c
+index 5262cde..77a277a 100644
+--- a/tests/protocols/treeland-shortcut-manager-desktop-v3/treeland-shortcut-manager-desktop-v3.c
++++ b/tests/protocols/treeland-shortcut-manager-desktop-v3/treeland-shortcut-manager-desktop-v3.c
+@@ -280,6 +280,25 @@ int protocol_test_run(const char *socket_name)
+         || client.activated_flags != TREELAND_SHORTCUT_MANAGER_V3_KEYBIND_FLAG_KEY_PRESS)
+         goto failed;
+     stage = 6;
++    send_key(virtual_keyboard, 60, WL_KEYBOARD_KEY_STATE_RELEASED); // KEY_F2
++
++    // Qt's keysym table has no entry for XF86Info; the seat maps it to Qt::Key_Info.
++    treeland_shortcut_manager_v3_bind_key(
++        manager, "info-shortcut", "Info",
++        TREELAND_SHORTCUT_MANAGER_V3_KEYBIND_FLAG_KEY_PRESS,
++        TREELAND_SHORTCUT_MANAGER_V3_ACTION_NOTIFY);
++    if (wl_display_roundtrip(connection.display) < 0 || client.bind_failure)
++        goto failed;
++    stage = 7;
++    send_key(virtual_keyboard, 358, WL_KEYBOARD_KEY_STATE_PRESSED); // KEY_INFO
++    if (wl_display_roundtrip(connection.display) < 0 || client.activated != 2
++        || strcmp(client.activated_name, "info-shortcut") != 0
++        || client.activated_flags != TREELAND_SHORTCUT_MANAGER_V3_KEYBIND_FLAG_KEY_PRESS)
++        goto failed;
++    stage = 8;
++    send_key(virtual_keyboard, 358, WL_KEYBOARD_KEY_STATE_RELEASED); // KEY_INFO
++    if (wl_display_roundtrip(connection.display) < 0)
++        goto failed;
+ 
+     treeland_shortcut_capture_v3_destroy(capture);
+     zwp_virtual_keyboard_v1_destroy(virtual_keyboard);
+diff --git a/waylib/src/server/kernel/wseat.cpp b/waylib/src/server/kernel/wseat.cpp
+index bc398b4..a2d1a9a 100644
+--- a/waylib/src/server/kernel/wseat.cpp
++++ b/waylib/src/server/kernel/wseat.cpp
+@@ -830,6 +830,10 @@ void WSeatPrivate::on_keyboard_key(wlr_keyboard_key_event *event, WInputDevice *
+     }
+ 
+     int qtkey = QXkbCommon::keysymToQtKey(sym, modifiers, keyboard->xkb_state, code);
++    // Qt has Qt::Key_Info but its keysym table has no entry for XF86Info
++    // (evdev KEY_INFO), so the key would reach shortcuts as an unknown key.
++    if (qtkey == 0 && sym == XKB_KEY_XF86Info)
++        qtkey = Qt::Key_Info;
+     const QString &text = QXkbCommon::lookupString(keyboard->xkb_state, code);
+ 
+     QKeyEvent e(et, qtkey, modifiers, code, event->keycode, wlr_keyboard_get_modifiers(keyboard),

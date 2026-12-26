@@ -1,0 +1,359 @@
+From: aurora-silicon-dde <noreply@invalid>
+Date: Fri, 25 Dec 2026 23:57:37 -0300
+Subject: [PATCH] surface: keep the decoration radius when a surface is mapped
+ again
+
+A treeland-decoration context belongs to the wl_surface, not to its shell
+role. Qt keeps the wl_surface when a window is hidden and destroys only
+the role, so the context outlives the SurfaceWrapper, and DTK does not
+send set_corner_radius again when the window is shown.
+
+The wrapper of the second map gets its radius from the Decoration
+adapter, whose constructor applies the context that already exists.
+onSurfaceWrapperAdded() then ran the initial sync of the deprecated
+personalization protocol, which has no radius for such a client and
+reset the wrapper to "unset". The frame of the context stayed, without
+its radius.
+
+Toplevels hid the loss behind the DConfig windowRadius fallback, unless
+the client had asked for another radius. Popups and layer surfaces have
+no fallback: from the second time they were shown, they had square
+corners, and the border, the content and the background blur were
+drawn on the whole rectangle around the rounded shape the client paints.
+The windowed launcher and the OSD of dde-shell are layer surfaces that
+are hidden and shown all the time.
+
+Run the initial sync of the deprecated protocol before the Decoration
+adapter is created, as the popup defaults already do, so an existing
+decoration context wins. Later changes still follow the signals of both
+protocols.
+
+The decoration protocol test now maps a layer surface twice on the same
+wl_surface and expects the radius of its context on the second wrapper.
+---
+ src/core/surfaceprotocolcontroller.cpp        |  37 +++--
+ .../CMakeLists.txt                            |   1 +
+ .../treeland-decoration-unstable-v1/README.md |   6 +
+ .../treeland-decoration-unstable-v1/setup.cpp |  20 +++
+ .../treeland-decoration-unstable-v1.c         | 138 ++++++++++++++++++
+ .../treeland-decoration-unstable-v1.h         |  10 ++
+ 6 files changed, 197 insertions(+), 15 deletions(-)
+
+diff --git a/src/core/surfaceprotocolcontroller.cpp b/src/core/surfaceprotocolcontroller.cpp
+index decdd65..755711e 100644
+--- a/src/core/surfaceprotocolcontroller.cpp
++++ b/src/core/surfaceprotocolcontroller.cpp
+@@ -202,6 +202,28 @@ void SurfaceProtocolController::onSurfaceWrapperAdded(SurfaceWrapper *wrapper)
+         connect(wrapper, &SurfaceWrapper::aboutToBeInvalidated,
+                 attached, &Personalization::deleteLater);
+ 
++        // NOTE: corner radius is written by BOTH the deprecated personalization
++        // protocol (here) and the new decoration protocol (Decoration::applyContext).
++        // The two are not arbitrated; if a client uses both, the last signal to
++        // arrive wins. This is intentional: clients are expected to use only one
++        // of the two protocols. When the deprecated personalization protocol is
++        // removed, drop this block and its setRadius() call — the decoration
++        // protocol already drives SurfaceWrapper::setRadius() on its own.
++        auto updateCornerRadius = [attached] {
++            // The deprecated protocol has no "unset" state, so its 0 keeps meaning
++            // "use the compositor default" rather than "square corners".
++            const auto radius = attached->cornerRadius();
++            attached->surfaceWrapper()->setRadius(radius > 0 ? radius : -1);
++        };
++        connect(attached, &Personalization::cornerRadiusChanged, this, updateCornerRadius);
++        // This initial sync must run BEFORE the Decoration adapter below. Its
++        // constructor applies a decoration context that already exists for the
++        // wl_surface: a client that hides and shows a window keeps the wl_surface
++        // and its context, and does not send the radius again. Syncing afterwards
++        // would reset that radius to "unset", which leaves popups and layer
++        // surfaces with square corners inside their frame.
++        updateCornerRadius();
++
+         // New SSD personalization protocol (treeland-decoration-unstable-v1).
+         // The frozen Personalization above handles the deprecated
+         // treeland-personalization-manager-v1 window context; per-window
+@@ -227,21 +249,6 @@ void SurfaceProtocolController::onSurfaceWrapperAdded(SurfaceWrapper *wrapper)
+         };
+         connect(attached, &Personalization::backgroundTypeChanged, this, updateBlur);
+ 
+-        // NOTE: corner radius is written by BOTH the deprecated personalization
+-        // protocol (here) and the new decoration protocol (Decoration::applyContext).
+-        // The two are not arbitrated; if a client uses both, the last signal to
+-        // arrive wins. This is intentional: clients are expected to use only one
+-        // of the two protocols. When the deprecated personalization protocol is
+-        // removed, drop this block and its setRadius() call — the decoration
+-        // protocol already drives SurfaceWrapper::setRadius() on its own.
+-        auto updateCornerRadius = [attached] {
+-            // The deprecated protocol has no "unset" state, so its 0 keeps meaning
+-            // "use the compositor default" rather than "square corners".
+-            const auto radius = attached->cornerRadius();
+-            attached->surfaceWrapper()->setRadius(radius > 0 ? radius : -1);
+-        };
+-        connect(attached, &Personalization::cornerRadiusChanged, this, updateCornerRadius);
+-        updateCornerRadius();
+         updateBlur();
+         if (wrapper->isLaunchpad())
+             wrapper->setCoverEnabled(true);
+diff --git a/tests/protocols/treeland-decoration-unstable-v1/CMakeLists.txt b/tests/protocols/treeland-decoration-unstable-v1/CMakeLists.txt
+index 9c86d0b..115a1a7 100644
+--- a/tests/protocols/treeland-decoration-unstable-v1/CMakeLists.txt
++++ b/tests/protocols/treeland-decoration-unstable-v1/CMakeLists.txt
+@@ -4,6 +4,7 @@ treeland_add_protocol_test(
+     XML "${TREELAND_PROTOCOLS_DATA_DIR}/treeland-decoration-unstable-v1.xml"
+     EXTRA_XMLS
+         "${WAYLAND_PROTOCOLS_DATADIR}/unstable/xdg-decoration/xdg-decoration-unstable-v1.xml"
++        "${WLROOTS_PROTOCOL_DIR}/wlr-layer-shell-unstable-v1.xml"
+     SETUP "${CMAKE_CURRENT_SOURCE_DIR}/setup.cpp"
+     CLIENT "${CMAKE_CURRENT_SOURCE_DIR}/treeland-decoration-unstable-v1.c"
+ )
+diff --git a/tests/protocols/treeland-decoration-unstable-v1/README.md b/tests/protocols/treeland-decoration-unstable-v1/README.md
+index 044295d..d61f1a0 100644
+--- a/tests/protocols/treeland-decoration-unstable-v1/README.md
++++ b/tests/protocols/treeland-decoration-unstable-v1/README.md
+@@ -17,3 +17,9 @@ configure 必须是最大化矩形减去标题栏高度，通过 `treeland-decor
+ SSD 标题栏在最大化之后出现、消失或恢复，都不能留下按旧 padding 计算的 configure，
+ 否则窗口会正好高/矮一个标题栏。
+ Tiling / Fullscreen 状态、阴影和描边参数的具体渲染、协议错误路径仍未覆盖。
++
++A layer surface is also mapped, decorated with `set_corner_radius(16)`, unmapped by
++destroying only its `zwlr_layer_surface_v1` role, and mapped again on the same
++`wl_surface` without sending any decoration request a second time, as a toolkit does
++when a window is hidden and shown. The second `SurfaceWrapper` must have a frame and
++read back radius 16 from the decoration context that outlived the first one.
+diff --git a/tests/protocols/treeland-decoration-unstable-v1/setup.cpp b/tests/protocols/treeland-decoration-unstable-v1/setup.cpp
+index 4474b86..63aa016 100644
+--- a/tests/protocols/treeland-decoration-unstable-v1/setup.cpp
++++ b/tests/protocols/treeland-decoration-unstable-v1/setup.cpp
+@@ -14,6 +14,7 @@
+ #include <QCoreApplication>
+ #include <QEventLoop>
+ #include <QMetaObject>
++#include <QPointer>
+ 
+ #include <wbackend.h>
+ 
+@@ -21,6 +22,8 @@
+ 
+ namespace {
+ SurfaceWrapper *g_toplevel = nullptr;
++QPointer<SurfaceWrapper> g_layer;
++int g_layerGeneration = 0;
+ 
+ void flushUserConfig(TreelandUserConfig *config)
+ {
+@@ -55,6 +58,10 @@ void protocol_test_setup(WaylandServer *server)
+                      [](SurfaceWrapper *wrapper) {
+                          if (wrapper->type() == SurfaceWrapper::Type::XdgToplevel)
+                              g_toplevel = wrapper;
++                         if (wrapper->type() == SurfaceWrapper::Type::Layer) {
++                             g_layer = wrapper;
++                             ++g_layerGeneration;
++                         }
+                      });
+ }
+ 
+@@ -79,6 +86,19 @@ extern "C" void decoration_read_server_state(void *data)
+     state->titlebar_height = g_toplevel->surfaceItem()->topPadding();
+ }
+ 
++extern "C" void decoration_read_layer_state(void *data)
++{
++    auto *state = static_cast<decoration_layer_state *>(data);
++    *state = {};
++    state->generation = g_layerGeneration;
++    if (!g_layer)
++        return;
++
++    state->valid = 1;
++    state->no_decoration = g_layer->noDecoration();
++    state->radius = g_layer->radius();
++}
++
+ extern "C" void decoration_set_effect_switches(void *data)
+ {
+     if (!g_toplevel || !g_toplevel->desktop())
+diff --git a/tests/protocols/treeland-decoration-unstable-v1/treeland-decoration-unstable-v1.c b/tests/protocols/treeland-decoration-unstable-v1/treeland-decoration-unstable-v1.c
+index bdff183..8c285cd 100644
+--- a/tests/protocols/treeland-decoration-unstable-v1/treeland-decoration-unstable-v1.c
++++ b/tests/protocols/treeland-decoration-unstable-v1/treeland-decoration-unstable-v1.c
+@@ -6,6 +6,7 @@
+ #include "xdg-toplevel-client.h"
+ #include "treeland-decoration-unstable-v1-client-protocol.h"
+ #include "xdg-decoration-unstable-v1-client-protocol.h"
++#include "wlr-layer-shell-unstable-v1-client-protocol.h"
+ 
+ #include <stdio.h>
+ 
+@@ -127,6 +128,140 @@ static int set_titlebar_mode(struct client_connection *connection,
+     return 1;
+ }
+ 
++struct layer_configure_state {
++    uint32_t serial;
++    int received;
++};
++
++static void layer_configure(void *data, struct zwlr_layer_surface_v1 *layer, uint32_t serial,
++                            uint32_t width, uint32_t height)
++{
++    (void)layer;
++    (void)width;
++    (void)height;
++    struct layer_configure_state *state = data;
++    state->serial = serial;
++    state->received = 1;
++}
++
++static void layer_closed(void *data, struct zwlr_layer_surface_v1 *layer)
++{
++    (void)data;
++    (void)layer;
++}
++
++static const struct zwlr_layer_surface_v1_listener layer_listener = {
++    .configure = layer_configure,
++    .closed = layer_closed,
++};
++
++// Give SURFACE the layer role and map it with BUFFER.
++static struct zwlr_layer_surface_v1 *map_layer(struct client_connection *connection,
++                                               struct zwlr_layer_shell_v1 *shell,
++                                               struct wl_surface *surface,
++                                               struct wl_buffer *buffer,
++                                               struct layer_configure_state *state)
++{
++    *state = (struct layer_configure_state){ 0 };
++    struct zwlr_layer_surface_v1 *layer = zwlr_layer_shell_v1_get_layer_surface(
++        shell, surface, NULL, ZWLR_LAYER_SHELL_V1_LAYER_OVERLAY, "decoration-test");
++    if (!layer)
++        return NULL;
++    zwlr_layer_surface_v1_add_listener(layer, &layer_listener, state);
++    zwlr_layer_surface_v1_set_size(layer, 1, 1);
++    wl_surface_commit(surface);
++    for (int i = 0; i < 32 && !state->received; ++i) {
++        if (wl_display_roundtrip(connection->display) < 0)
++            break;
++    }
++    if (!state->received) {
++        zwlr_layer_surface_v1_destroy(layer);
++        return NULL;
++    }
++    zwlr_layer_surface_v1_ack_configure(layer, state->serial);
++    wl_surface_attach(surface, buffer, 0, 0);
++    wl_surface_damage(surface, 0, 0, 1, 1);
++    wl_surface_commit(surface);
++    if (wl_display_roundtrip(connection->display) < 0) {
++        zwlr_layer_surface_v1_destroy(layer);
++        return NULL;
++    }
++    return layer;
++}
++
++static int expect_layer(int generation, double radius, const char *step)
++{
++    struct decoration_layer_state state = { 0 };
++    if (!invoke_on_server_thread(decoration_read_layer_state, &state)) {
++        TEST_ERROR("decoration: layer state unavailable\n");
++        return 1;
++    }
++    if (state.valid && state.generation == generation && !state.no_decoration
++        && state.radius == radius)
++        return 0;
++    TEST_ERROR("decoration: %s: valid=%d generation=%d noDecoration=%d radius=%g, "
++               "expected generation %d with a frame and radius %g\n",
++               step, state.valid, state.generation, state.no_decoration, state.radius,
++               generation, radius);
++    return 1;
++}
++
++// A toolkit that hides and shows a window destroys only the shell role: the
++// wl_surface and its decoration context live on, and nothing is sent again.
++// The surface mapped for the second time must keep the radius of that context.
++static int layer_remap_keeps_radius(struct client_connection *connection,
++                                    struct treeland_decoration_manager_v1 *manager,
++                                    struct xdg_toplevel_client *toplevel)
++{
++    // Version 3 adds the destroy request used below.
++    struct zwlr_layer_shell_v1 *shell = client_bind(connection, "zwlr_layer_shell_v1",
++                                                    &zwlr_layer_shell_v1_interface, 3);
++    if (!shell) {
++        TEST_ERROR("decoration: layer shell missing\n");
++        return 1;
++    }
++    struct wl_surface *surface = wl_compositor_create_surface(toplevel->compositor);
++    struct layer_configure_state configure = { 0 };
++    struct zwlr_layer_surface_v1 *layer =
++        surface ? map_layer(connection, shell, surface, toplevel->buffer, &configure) : NULL;
++    if (!layer) {
++        TEST_ERROR("decoration: layer surface was not mapped\n");
++        return 1;
++    }
++
++    // Like a toolkit, decorate the surface once it has been mapped.
++    struct treeland_decoration_context_v1 *context =
++        treeland_decoration_manager_v1_get_decoration_context(manager, surface);
++    if (!context) {
++        TEST_ERROR("decoration: layer context creation failed\n");
++        return 1;
++    }
++    treeland_decoration_context_v1_set_corner_radius(context, 16);
++    if (wl_display_roundtrip(connection->display) < 0
++        || expect_layer(1, 16, "layer surface decorated after its first map"))
++        return 1;
++
++    zwlr_layer_surface_v1_destroy(layer);
++    wl_surface_attach(surface, NULL, 0, 0);
++    wl_surface_commit(surface);
++    if (wl_display_roundtrip(connection->display) < 0)
++        return 1;
++
++    layer = map_layer(connection, shell, surface, toplevel->buffer, &configure);
++    if (!layer) {
++        TEST_ERROR("decoration: layer surface was not mapped again\n");
++        return 1;
++    }
++    if (expect_layer(2, 16, "layer surface mapped again with its old context"))
++        return 1;
++
++    treeland_decoration_context_v1_destroy(context);
++    zwlr_layer_surface_v1_destroy(layer);
++    wl_surface_destroy(surface);
++    zwlr_layer_shell_v1_destroy(shell);
++    return wl_display_roundtrip(connection->display) < 0;
++}
++
+ int protocol_test_run(const char *socket_name)
+ {
+     struct client_connection connection;
+@@ -254,6 +389,9 @@ int protocol_test_run(const char *socket_name)
+     if (expect_maximized_configure(&connection, &toplevel, "the title bar came back"))
+         return 1;
+ 
++    if (layer_remap_keeps_radius(&connection, manager, &toplevel))
++        return 1;
++
+     zxdg_toplevel_decoration_v1_destroy(decoration);
+     zxdg_decoration_manager_v1_destroy(decorationManager);
+     treeland_decoration_context_v1_destroy(context);
+diff --git a/tests/protocols/treeland-decoration-unstable-v1/treeland-decoration-unstable-v1.h b/tests/protocols/treeland-decoration-unstable-v1/treeland-decoration-unstable-v1.h
+index 1749e63..edcb492 100644
+--- a/tests/protocols/treeland-decoration-unstable-v1/treeland-decoration-unstable-v1.h
++++ b/tests/protocols/treeland-decoration-unstable-v1/treeland-decoration-unstable-v1.h
+@@ -30,7 +30,17 @@ struct decoration_effect_switches {
+     int border;
+ };
+ 
++// The most recently added layer surface wrapper.
++struct decoration_layer_state {
++    int valid;
++    // Number of layer surface wrappers created so far.
++    int generation;
++    int no_decoration;
++    double radius;
++};
++
+ void decoration_read_server_state(void *data);
++void decoration_read_layer_state(void *data);
+ void decoration_set_effect_switches(void *data);
+ void decoration_set_effect_level(void *data);
+ 

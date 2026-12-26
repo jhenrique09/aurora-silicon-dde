@@ -1,0 +1,132 @@
+# treeland
+
+Spec and patches of `treeland` as this project builds it. The
+[overview](../../README.md#packages) says how the packages are put together
+and how to build them.
+
+## Aurora Silicon DDE changes
+
+Packaged as `treeland 0.12.6-4.20261226git.aurora7`. Brightness of a panel that has a backlight and no gamma LUT, with a perceptual curve; corner radius of popups shown again; the Info key; lines around a software cursor; night light through the color matrix of the CRTC; fingerprint on the lock screen; a mode list that changes in a running session; a transient white point.
+
+Build the `ddm` and `dde-wlroots` of this project first: the spec needs `ddm-devel(fingerprint-unlock)` and the `.aurora3` dde-wlroots, which is linked statically.
+
+`aurora-0002` and the rounding part of `aurora-0001` are proposed upstream as [linuxdeepin/treeland#1919](https://github.com/linuxdeepin/treeland/pull/1919), `aurora-0301` as [#1920](https://github.com/linuxdeepin/treeland/pull/1920).
+
+### Patch100: [`aurora-0001-output-apply-backlight-brightness-without-gamma-lut.patch`](aurora-0001-output-apply-backlight-brightness-without-gamma-lut.patch)
+
+**output: accept a backlight write that is within one hardware step**
+
+Output::setOutputColor() compared the brightness read back from the
+backlight with the requested one using qFuzzyCompare(). The backlight
+rounds to whole hardware steps (75.2 of 500 becomes 76), so the two
+values are rarely equal and a successful write was reported as failed.
+On an output without a gamma LUT, which cannot make up the difference,
+the request then finished as "failed" and the brightness was never
+saved. That is the case on Apple Silicon laptops, where the display
+coprocessor exposes no gamma LUT.
+
+### Patch101: [`aurora-0002-backlight-fix-single-backlight-heuristic.patch`](aurora-0002-backlight-fix-single-backlight-heuristic.patch)
+
+**backlight: fix the single backlight heuristic for the internal panel**
+
+Backlight::createForOutput() falls back to "the only backlight device
+belongs to eDP-1" when no device matches the connector id. The
+directory listing used QDir::NoDot, which still returns "..", so a
+system with one backlight device was counted as having two and the
+fallback never matched.
+
+### Patch102: [`aurora-0003-backlight-perceptual-curve-on-linear-backlights.patch`](aurora-0003-backlight-perceptual-curve-on-linear-backlights.patch)
+
+**backlight: use a perceptual curve on linear backlights**
+
+The brightness of an output was written to the backlight as a plain
+fraction of its range. On a backlight whose levels are proportional to
+the luminance of the panel, equal steps then look very unequal: on a
+500 nit panel the first 10% step covers about a third of the range the
+eye perceives, and the last one almost nothing.
+
+### Patch103: [`aurora-0004-surface-keep-decoration-radius-when-mapped-again.patch`](aurora-0004-surface-keep-decoration-radius-when-mapped-again.patch)
+
+**surface: keep the decoration radius when a surface is mapped again**
+
+A treeland-decoration context belongs to the wl_surface, not to its shell
+role. Qt keeps the wl_surface when a window is hidden and destroys only
+the role, so the context outlives the SurfaceWrapper, and DTK does not
+send set_corner_radius again when the window is shown.
+
+### Patch104: [`aurora-0005-seat-map-xf86info-keysym.patch`](aurora-0005-seat-map-xf86info-keysym.patch)
+
+**seat: map the XF86Info keysym to Qt::Key_Info**
+
+WSeat converts keysyms with QXkbCommon::keysymToQtKey(). Qt has
+Qt::Key_Info, and QKeySequence names it "Info", but its keysym table has
+no entry for XF86Info, the keysym of evdev KEY_INFO. The key reached the
+compositor as key 0, so a shortcut bound to "Info" never matched and a
+shortcut capture rejected the key.
+
+### Patch105: [`aurora-0006-renderer-clear-whole-target-on-full-render-region.patch`](aurora-0006-renderer-clear-whole-target-on-full-render-region.patch)
+
+**renderer: clear the whole target when the render region is full**
+
+With damage tracking in its default mode a preserved render target is
+not cleared by the load operation of the render pass. WSGBatchRenderer
+clears the render region with a quad instead, and for a full render
+region it limited that clear to the viewport rect.
+
+### Patch106: [`aurora-0007-cursor-load-image-for-the-scale-of-its-output.patch`](aurora-0007-cursor-load-image-for-the-scale-of-its-output.patch)
+
+**cursor: load the cursor image for the scale of its output**
+
+WQuickCursor loaded its xcursor image for the device pixel ratio of the
+render window, which is the largest scale of all outputs. Every output
+has its own cursor item, rendered into the cursor layer of that output
+at the scale of that output, so on an output with a smaller scale the
+image was too large and was scaled down: with the internal panel at
+175% and an external display at 125%, the 48 pixel image covered 34.29
+pixels of the external display.
+
+### Patch201: [`aurora-0201-output-apply-color-temperature-through-color-matrix.patch`](aurora-0201-output-apply-color-temperature-through-color-matrix.patch)
+
+**output: apply the color temperature through the color matrix without a gamma LUT**
+
+Output::setOutputColor() turns the color temperature and the brightness
+into one gain per channel and commits them as a linear gamma ramp. An
+output without a gamma LUT could not take a color temperature at all, so
+the night light did nothing there. That is the case on Apple Silicon
+laptops: the display coprocessor exposes a color matrix (the KMS "CTM"
+property of the CRTC) and no gamma LUT.
+
+### Patch202: [`aurora-0101-lockscreen-ask-ddm-for-a-fingerprint-conversation.patch`](aurora-0101-lockscreen-ask-ddm-for-a-fingerprint-conversation.patch)
+
+**lockscreen: ask ddm for a fingerprint conversation**
+
+The lock screen sends the user and the password to ddm and waits for the
+answer. With a ddm that advertises Capability::FingerprintUnlock it can
+also ask for a fingerprint conversation that runs next to the password
+prompt; ddm unlocks the session on a PAM success of either, and tells
+the greeter with the UserActivateMessage it already handles. Treeland
+runs as the "dde" user and never talks to PAM or to fprintd for this.
+
+### Patch301: [`aurora-0301-output-choose-the-mode-again-when-the-mode-list-changes.patch`](aurora-0301-output-choose-the-mode-again-when-the-mode-list-changes.patch)
+
+**output: choose the mode again when the mode list of an output changes**
+
+An output of the DRM backend can get another mode list while it stays
+connected. dde-wlroots then sends request_state with the new preferred
+mode, and OutputManager committed that request as it was: right for a
+nested output, which only ever asks for the size of its window, but not for
+a screen. It would drop a resolution chosen by the user, skip the windows,
+the other outputs and the saved settings, and fail on a screen that is
+powered off.
+
+### Patch401: [`aurora-0401-output-transient-white-point.patch`](aurora-0401-output-transient-white-point.patch)
+
+**output: add a transient white point next to the color temperature**
+
+The color temperature of an output is the night light setting: one value
+that treeland_output_picture_control_v2 sets, that is saved in the output
+configuration and reported back to every client. A second source of color
+adjustment, such as a service that follows an ambient light sensor which
+reports the color of the light, has nowhere to go. Writing through the
+picture control would overwrite the value the user chose, save its own
+value on every step of a fade and move the slider in the Control Center.

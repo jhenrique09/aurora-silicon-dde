@@ -1,0 +1,123 @@
+From: aurora-silicon-dde <noreply@invalid>
+Date: Fri, 25 Dec 2026 20:46:58 -0300
+Subject: [PATCH] backlight: use a perceptual curve on linear backlights
+
+The brightness of an output was written to the backlight as a plain
+fraction of its range. On a backlight whose levels are proportional to
+the luminance of the panel, equal steps then look very unequal: on a
+500 nit panel the first 10% step covers about a third of the range the
+eye perceives, and the last one almost nothing.
+
+When the backlight device reports its scale as "linear", map the
+brightness through CIE 1931 lightness in both directions, so that equal
+steps look equal. Backlights that report "non-linear" or "unknown" are
+left as they are.
+
+The mapping lives in Backlight, so the brightness seen by clients and
+saved in the output configuration is the perceptual one.
+---
+ src/output/backlight.cpp | 45 ++++++++++++++++++++++++++++++++++++++--
+ src/output/backlight.h   | 10 ++++++---
+ 2 files changed, 50 insertions(+), 5 deletions(-)
+
+diff --git a/src/output/backlight.cpp b/src/output/backlight.cpp
+index 96c97c4..4ef10f1 100644
+--- a/src/output/backlight.cpp
++++ b/src/output/backlight.cpp
+@@ -3,10 +3,32 @@
+ 
+ #include "backlight.h"
+ 
++#include <cmath>
++
+ #include "woutput.h"
+ 
+ #include "common/treelandlogging.h"
+ 
++// CIE 1931 lightness, both ways, with all values in the range 0..1.
++//
++// Lightness is how bright a luminance looks. On a backlight whose levels are
++// proportional to the luminance, equal steps of the level look very unequal:
++// most of the visible change is in the first few percent. Mapping the
++// brightness through this curve makes equal steps look equal.
++static qreal lightnessToLuminance(qreal lightness)
++{
++    if (lightness <= 0.08)
++        return lightness / 9.033;
++    return std::pow((lightness + 0.16) / 1.16, 3.0);
++}
++
++static qreal luminanceToLightness(qreal luminance)
++{
++    if (luminance <= 0.08 / 9.033)
++        return luminance * 9.033;
++    return 1.16 * std::cbrt(luminance) - 0.16;
++}
++
+ Backlight::Backlight(const QString &name)
+     : m_name(name)
+ {
+@@ -25,6 +47,14 @@ Backlight::Backlight(const QString &name)
+     m_brightnessLevel = brightnessFile.readLine().trimmed().toLongLong(&ok);
+     brightnessFile.close();
+     Q_ASSERT(ok);
++
++    // "linear", "non-linear" or "unknown". Only a backlight known to be
++    // linear is corrected: a non-linear one is already perceptual.
++    QFile scaleFile(QString("/sys/class/backlight/%1/scale").arg(name));
++    if (scaleFile.open(QIODevice::ReadOnly)) {
++        m_linearScale = scaleFile.readLine().trimmed() == "linear";
++        scaleFile.close();
++    }
+ }
+ 
+ Backlight::~Backlight()
+@@ -34,12 +64,23 @@ Backlight::~Backlight()
+ 
+ qreal Backlight::brightness() const
+ {
+-    return m_brightnessLevel / static_cast<qreal>(m_maxBrightness);
++    qreal fraction = m_brightnessLevel / static_cast<qreal>(m_maxBrightness);
++    return m_linearScale ? luminanceToLightness(fraction) : fraction;
++}
++
++qreal Backlight::stepSize() const
++{
++    if (m_maxBrightness <= 0)
++        return 1.0;
++    qreal step = 1.0 / m_maxBrightness;
++    // The curve is steepest at the bottom, so the first step is the largest.
++    return m_linearScale ? luminanceToLightness(step) : step;
+ }
+ 
+ qreal Backlight::setBrightness(qreal brightness)
+ {
+-    qlonglong brightnessLevel = qMin(qCeil(brightness * m_maxBrightness), m_maxBrightness);
++    qreal fraction = m_linearScale ? lightnessToLuminance(qBound(0.0, brightness, 1.0)) : brightness;
++    qlonglong brightnessLevel = qMin(qCeil(fraction * m_maxBrightness), m_maxBrightness);
+ 
+     if (brightnessLevel == m_brightnessLevel) {
+         return this->brightness();
+diff --git a/src/output/backlight.h b/src/output/backlight.h
+index 956b6f2..b13fdc6 100644
+--- a/src/output/backlight.h
++++ b/src/output/backlight.h
+@@ -19,11 +19,15 @@ public:
+     static Backlight* createForOutput(WOutput* output);
+     qreal brightness() const;
+     qreal setBrightness(qreal brightness);
+-    // Size of one hardware step as a fraction of the full range. A requested
+-    // brightness can only be honoured to within this much.
+-    qreal stepSize() const { return m_maxBrightness > 0 ? 1.0 / m_maxBrightness : 1.0; }
++    // Largest change in brightness() that one hardware step can cause. A
++    // requested brightness can only be honoured to within this much.
++    qreal stepSize() const;
+ private:
+     qlonglong m_maxBrightness;
+     qlonglong m_brightnessLevel;
++    // The hardware levels are proportional to the luminance of the panel
++    // ("linear" in the scale attribute of the backlight device). The
++    // brightness exposed by this class is then a perceptual one.
++    bool m_linearScale = false;
+     QString m_name;
+ };

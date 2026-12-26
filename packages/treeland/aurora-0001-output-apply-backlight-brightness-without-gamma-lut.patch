@@ -1,0 +1,70 @@
+From: aurora-silicon-dde <noreply@invalid>
+Date: Sat, 26 Dec 2026 00:20:00 -0300
+Subject: [PATCH] output: accept a backlight write that is within one
+ hardware step
+
+Output::setOutputColor() compared the brightness read back from the
+backlight with the requested one using qFuzzyCompare(). The backlight
+rounds to whole hardware steps (75.2 of 500 becomes 76), so the two
+values are rarely equal and a successful write was reported as failed.
+On an output without a gamma LUT, which cannot make up the difference,
+the request then finished as "failed" and the brightness was never
+saved. That is the case on Apple Silicon laptops, where the display
+coprocessor exposes no gamma LUT.
+
+Treat the write as applied when the value read back is within one
+hardware step of the request, and print the "does not support gamma
+LUT" warning only when the backlight was not applied.
+
+A request that carries a color temperature for an output without a
+gamma LUT is still rejected as unsupported, as before.
+---
+ src/output/backlight.h |  3 +++
+ src/output/output.cpp  | 13 ++++++++++---
+ 2 files changed, 13 insertions(+), 3 deletions(-)
+
+diff --git a/src/output/backlight.h b/src/output/backlight.h
+index d23c744..956b6f2 100644
+--- a/src/output/backlight.h
++++ b/src/output/backlight.h
+@@ -19,6 +19,9 @@ public:
+     static Backlight* createForOutput(WOutput* output);
+     qreal brightness() const;
+     qreal setBrightness(qreal brightness);
++    // Size of one hardware step as a fraction of the full range. A requested
++    // brightness can only be honoured to within this much.
++    qreal stepSize() const { return m_maxBrightness > 0 ? 1.0 / m_maxBrightness : 1.0; }
+ private:
+     qlonglong m_maxBrightness;
+     qlonglong m_brightnessLevel;
+diff --git a/src/output/output.cpp b/src/output/output.cpp
+index 8f96bb2..a704034 100644
+--- a/src/output/output.cpp
++++ b/src/output/output.cpp
+@@ -1699,7 +1699,12 @@ void Output::setOutputColor(qreal brightness,
+ 
+     if (m_backlight) {
+         qreal backlightBrightness = m_backlight->setBrightness(brightness);
+-        backlightApplied = qFuzzyCompare(backlightBrightness, brightness);
++        // The backlight rounds to whole hardware steps (75.2 of 500 becomes
++        // 76), so the value read back rarely equals the request exactly.
++        // Accept anything within one step: an exact comparison reported a
++        // successful write as failed and never saved the brightness on panels
++        // without a gamma LUT to make up the difference.
++        backlightApplied = qAbs(backlightBrightness - brightness) <= m_backlight->stepSize();
+         if (backlightBrightness != 0)
+             brightnessCorrection = qBound(0.0, brightness / backlightBrightness, 1.0);
+     } else {
+@@ -1714,8 +1719,10 @@ void Output::setOutputColor(qreal brightness,
+         if (resultCallback)
+             resultCallback(backlightApplied ? CommitColorResult::Success
+                                             : CommitColorResult::Failed);
+-        qCWarning(lcTlOutput) << " Output " << outputName
+-                             << " does not support gamma LUT! Brightness and color temperature adjustments through gamma will have no effect.";
++        if (!backlightApplied) {
++            qCWarning(lcTlOutput) << " Output " << outputName
++                                 << " does not support gamma LUT! Brightness and color temperature adjustments through gamma will have no effect.";
++        }
+         return;
+     }
+ 
