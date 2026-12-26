@@ -1,0 +1,8 @@
+# Replay the saved click level when the built-in trackpad appears or its
+# actuator binds late. Runs after Aurora's 64-aurora-trackpad-clicks.rules has
+# selected host feedback (haptic_press=Y); without it the firmware owns the
+# click and there is nothing to restore.
+# Adapted from aurora-platform, trackpad/65-aurora-trackpad-level.rules.
+ACTION=="add|bind", SUBSYSTEM=="hid", DRIVER=="magicmouse", TEST=="../of_node/actuator", \
+  TEST=="/var/lib/aurora-trackpad/level", ATTR{[module/hid_magicmouse]parameters/haptic_press}=="Y", \
+  RUN+="/usr/libexec/aurora-dde-trackpad/aurora-trackpad-click --restore"

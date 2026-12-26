@@ -1,0 +1,154 @@
+#!/usr/bin/python3 -I
+# SPDX-License-Identifier: GPL-2.0-only
+"""Command line front end for the built-in trackpad click settings.
+
+Reads go straight to the helper. Changes go through pkexec, so the polkit
+action decides who may make them. The settings are machine-wide: they are
+kernel module parameters, shared by every user and every desktop.
+"""
+
+import argparse
+import json
+import os
+import subprocess
+import sys
+
+HELPER = '/usr/libexec/aurora-dde-trackpad/aurora-trackpad-click'
+PKEXEC = '/usr/bin/pkexec'
+# The only values the helper accepts.
+LEVELS = ('light', 'medium', 'firm')
+KEYS = ('none', 'info', 'f13')
+
+
+def read(*args):
+    """Run a read-only helper query. Return (output, None) or (None, reason)."""
+    try:
+        proc = subprocess.run([HELPER, *args], capture_output=True, text=True)
+    except OSError as exc:
+        return None, exc.strerror
+    if proc.returncode:
+        return None, proc.stderr.strip() or f'helper exited with status {proc.returncode}'
+    return proc.stdout.strip(), None
+
+
+def read_force():
+    """Return ((live, saved), None) or (None, reason)."""
+    output, reason = read('--force')
+    if reason is not None:
+        return None, reason
+    names = output.split()
+    if len(names) != 2 or any(name not in KEYS for name in names):
+        return None, 'Unexpected helper output'
+    return tuple(names), None
+
+
+def write(setting):
+    """Apply one literal helper argument, as root or through polkit."""
+    if os.geteuid() == 0:
+        command = [HELPER, setting]
+    else:
+        command = [PKEXEC, '--disable-internal-agent', HELPER, setting]
+    try:
+        status = subprocess.run(command).returncode
+    except OSError as exc:
+        sys.exit(f'Cannot run {command[0]}: {exc.strerror}')
+    if status in (126, 127) and os.geteuid() != 0:
+        sys.exit('Not authorized: changes need an active local session, or run this command as root.')
+    return status
+
+
+def state():
+    level, level_reason = read()
+    force, force_reason = read_force()
+    result = {'available': level is not None, 'levels': list(LEVELS), 'keys': list(KEYS)}
+    if level is None:
+        result['reason'] = level_reason
+        return result
+    result['level'] = level
+    if force is None:
+        result['force'] = None
+        result['force_reason'] = force_reason
+    else:
+        result['force'] = {'live': force[0], 'saved': force[1]}
+    return result
+
+
+def describe_force(live, saved):
+    if live == saved:
+        return live
+    return f'{live} ({saved} saved, used when the trackpad driver is next loaded)'
+
+
+def cmd_status(args):
+    result = state()
+    if args.json:
+        print(json.dumps(result))
+        return 0 if result['available'] else 1
+    if not result['available']:
+        print(f"Click settings are not available: {result['reason']}", file=sys.stderr)
+        return 1
+    print(f"Click level: {result['level']}")
+    if result['force'] is None:
+        print(f"Force Click key: not available ({result['force_reason']})")
+    else:
+        print(f"Force Click key: {describe_force(**result['force'])}")
+    return 0
+
+
+def cmd_level(args):
+    if args.value is None:
+        level, reason = read()
+        if level is None:
+            sys.exit(reason)
+        print(level)
+        return 0
+    status = write(args.value)
+    # Read back in every case: the helper restores the old level on failure.
+    level, reason = read()
+    if status or level != args.value:
+        if level is not None:
+            print(f'Click level is still {level}.', file=sys.stderr)
+        return status or 1
+    return 0
+
+
+def cmd_force(args):
+    if args.value is None:
+        force, reason = read_force()
+        if force is None:
+            sys.exit(reason)
+        print(describe_force(*force))
+        return 0
+    status = write('force-' + args.value)
+    force, reason = read_force()
+    if status or force is None or force[1] != args.value:
+        return status or 1
+    if force[0] != force[1]:
+        print(f'Saved. The key stays {force[0]} until the trackpad driver is next loaded '
+              '(reboot; rebuild the initramfs first if it carries modprobe.d).')
+    return 0
+
+
+def main(argv):
+    parser = argparse.ArgumentParser(
+        prog='aurora-dde-trackpad',
+        description='Show or change the click settings of the built-in Force Touch trackpad. '
+                    'They apply to every user of this machine.')
+    commands = parser.add_subparsers(dest='command', metavar='COMMAND')
+    status = commands.add_parser('status', help='show the click level and the Force Click key (default)')
+    status.add_argument('--json', action='store_true', help='print one JSON object instead of text')
+    status.set_defaults(run=cmd_status)
+    level = commands.add_parser('level', help='show or set how firm a click is')
+    level.add_argument('value', nargs='?', choices=LEVELS)
+    level.set_defaults(run=cmd_level)
+    force = commands.add_parser('force', help='show or set the key a Force Click (deep press) sends')
+    force.add_argument('value', nargs='?', choices=KEYS)
+    force.set_defaults(run=cmd_force)
+    args = parser.parse_args(argv)
+    if args.command is None:
+        args = parser.parse_args(['status'])
+    return args.run(args)
+
+
+if __name__ == '__main__':
+    sys.exit(main(sys.argv[1:]))
