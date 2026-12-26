@@ -1,0 +1,508 @@
+From: aurora-silicon-dde <noreply@invalid>
+Date: Sat, 26 Dec 2026 12:03:06 -0300
+Subject: [PATCH] output-management-v1: follow a mode list that shrinks
+
+The mode list of an output could only grow for the clients of
+wlr-output-management: a mode added after the head was sent is announced,
+one that is taken off the list is never retired. Taking one off also had
+two worse effects:
+
+- set_mode looks the mode up on the list of the output. A client which
+  still has the withdrawn mode, because it was not told or because the
+  event is on its way, was killed with invalid_mode.
+- A head whose current mode is not on the list ran into the assertion in
+  head_send_state() when it was sent to a new client.
+
+No backend takes modes off the list yet. The next commit makes the DRM
+backend do so when the kernel stops offering them.
+
+- Send finished for the modes the output does not offer anymore and make
+  their resources inert. The current mode is kept while it is in use.
+- Announce the current mode even if it is not on the list.
+- In set_mode, check that the mode was announced for this head instead of
+  looking for it on the list. The compositor decides whether it can still
+  be used, and a configuration made before the change has an old serial and
+  is cancelled anyway.
+- Send done when only the list changed.
+
+test/run-mode-tests.sh builds and runs the test against a built tree; it is
+not wired into the CMake build.
+---
+ test/run-mode-tests.sh              |  34 ++++
+ test/test_output_management_modes.c | 262 ++++++++++++++++++++++++++++
+ types/wlr_output_management_v1.c    | 106 ++++++++---
+ 3 files changed, 381 insertions(+), 21 deletions(-)
+ create mode 100755 test/run-mode-tests.sh
+ create mode 100644 test/test_output_management_modes.c
+
+diff --git a/test/run-mode-tests.sh b/test/run-mode-tests.sh
+new file mode 100755
+index 0000000..ec7b77d
+--- /dev/null
++++ b/test/run-mode-tests.sh
+@@ -0,0 +1,34 @@
++#!/bin/sh
++# Builds and runs the tests for mode lists which change at run time against a
++# configured and built tree:
++#
++#   test/run-mode-tests.sh <build directory> [compiler flags]
++#
++# test_drm_hotplug_modes.c defines the libdrm calls it fakes itself, so it has
++# to be linked with the static library.
++set -eu
++src=$(cd "$(dirname "$0")/.." && pwd)
++build=$(cd "$1" && pwd)
++shift
++out=$(mktemp -d)
++trap 'rm -rf "$out"' EXIT
++export PKG_CONFIG_PATH="$build:${PKG_CONFIG_PATH:-}"
++lib=$(find "$build" -name 'libdde-wlroots.a' | head -n1)
++deps=$(sed -n 's/^Requires.*: *//p' "$(find "$build" -name dde-wlroots.pc | head -n1)" |
++	tr ',' '\n' | sed 's/[<>=].*//')
++xml=$src/protocol/wlr-output-management-unstable-v1.xml
++wayland-scanner client-header "$xml" \
++	"$out/wlr-output-management-unstable-v1-client-protocol.h"
++
++rc=0
++for name in test_output_management_modes test_drm_hotplug_modes; do
++	[ -f "$src/test/$name.c" ] || continue
++	# shellcheck disable=SC2046,SC2086
++	${CC:-cc} "$@" -std=gnu11 -D_GNU_SOURCE -DWLR_USE_UNSTABLE -Wno-old-style-definition \
++		-I"$out" -I"$src/include" $(find "$build" -type d -name include -printf '-I%p ') -I"$build" \
++		$(pkg-config --cflags $deps wayland-client) \
++		-o "$out/$name" "$src/test/$name.c" "$lib" \
++		$(pkg-config --libs $deps wayland-client) -lm
++	"$out/$name" || { echo "FAIL $name"; rc=1; }
++done
++exit $rc
+diff --git a/test/test_output_management_modes.c b/test/test_output_management_modes.c
+new file mode 100644
+index 0000000..312d0b9
+--- /dev/null
++++ b/test/test_output_management_modes.c
+@@ -0,0 +1,262 @@
++// Checks what a wlr-output-management client sees when the mode list of an
++// output changes while the output exists.
++//
++// Needs the static library and client bindings of the protocol, see the
++// comment in test/run-mode-tests.sh.
++#undef NDEBUG
++#include <assert.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <sys/socket.h>
++#include <unistd.h>
++#include <wayland-client.h>
++#include <wayland-server-core.h>
++#include <wlr/backend/headless.h>
++#include <wlr/types/wlr_output.h>
++#include <wlr/types/wlr_output_management_v1.h>
++#include "wlr-output-management-unstable-v1-client-protocol.h"
++
++struct client_mode {
++	struct zwlr_output_mode_v1 *proxy;
++	int width, height;
++	bool preferred, finished;
++};
++
++struct client {
++	struct wl_display *display;
++	struct zwlr_output_manager_v1 *manager;
++	struct zwlr_output_head_v1 *head;
++	struct client_mode modes[16];
++	size_t modes_len;
++	struct zwlr_output_mode_v1 *current;
++	uint32_t serial;
++	int done;
++};
++
++static struct wl_display *server;
++static struct wl_event_loop *loop;
++static struct wlr_output *output;
++static struct wlr_output_manager_v1 *manager;
++static struct wlr_output_mode *applied_mode;
++static int applied;
++
++static void mode_size(void *data, struct zwlr_output_mode_v1 *proxy,
++		int32_t width, int32_t height) {
++	struct client_mode *mode = data;
++	mode->width = width;
++	mode->height = height;
++}
++static void mode_refresh(void *data, struct zwlr_output_mode_v1 *proxy,
++		int32_t refresh) {}
++static void mode_preferred(void *data, struct zwlr_output_mode_v1 *proxy) {
++	((struct client_mode *)data)->preferred = true;
++}
++static void mode_finished(void *data, struct zwlr_output_mode_v1 *proxy) {
++	((struct client_mode *)data)->finished = true;
++}
++static const struct zwlr_output_mode_v1_listener mode_listener = {
++	.size = mode_size,
++	.refresh = mode_refresh,
++	.preferred = mode_preferred,
++	.finished = mode_finished,
++};
++
++static void noop() {}
++static void head_mode(void *data, struct zwlr_output_head_v1 *head,
++		struct zwlr_output_mode_v1 *proxy) {
++	struct client *client = data;
++	assert(client->modes_len < 16);
++	struct client_mode *mode = &client->modes[client->modes_len++];
++	mode->proxy = proxy;
++	zwlr_output_mode_v1_add_listener(proxy, &mode_listener, mode);
++}
++static void head_current_mode(void *data, struct zwlr_output_head_v1 *head,
++		struct zwlr_output_mode_v1 *proxy) {
++	((struct client *)data)->current = proxy;
++}
++static const struct zwlr_output_head_v1_listener head_listener = {
++	.name = noop, .description = noop, .physical_size = noop,
++	.mode = head_mode, .enabled = noop, .current_mode = head_current_mode,
++	.position = noop, .transform = noop, .scale = noop, .finished = noop,
++	.make = noop, .model = noop, .serial_number = noop, .adaptive_sync = noop,
++};
++
++static void manager_head(void *data, struct zwlr_output_manager_v1 *proxy,
++		struct zwlr_output_head_v1 *head) {
++	struct client *client = data;
++	client->head = head;
++	zwlr_output_head_v1_add_listener(head, &head_listener, client);
++}
++static void manager_done(void *data, struct zwlr_output_manager_v1 *proxy,
++		uint32_t serial) {
++	struct client *client = data;
++	client->serial = serial;
++	client->done++;
++}
++static const struct zwlr_output_manager_v1_listener manager_listener = {
++	.head = manager_head, .done = manager_done, .finished = noop,
++};
++
++static void registry_global(void *data, struct wl_registry *registry,
++		uint32_t name, const char *interface, uint32_t version) {
++	struct client *client = data;
++	if (strcmp(interface, zwlr_output_manager_v1_interface.name) == 0) {
++		client->manager = wl_registry_bind(registry, name,
++			&zwlr_output_manager_v1_interface, 4);
++		zwlr_output_manager_v1_add_listener(client->manager,
++			&manager_listener, client);
++	}
++}
++static const struct wl_registry_listener registry_listener = {
++	.global = registry_global, .global_remove = noop,
++};
++
++// Both ends live in this thread: move messages until neither has any left
++static void settle(struct client *client) {
++	for (int i = 0; i < 8; i++) {
++		wl_display_flush(client->display);
++		wl_event_loop_dispatch(loop, 0);
++		wl_display_flush_clients(server);
++		while (wl_display_prepare_read(client->display) != 0) {
++			wl_display_dispatch_pending(client->display);
++		}
++		wl_display_read_events(client->display);
++		wl_display_dispatch_pending(client->display);
++	}
++	assert(wl_display_get_error(client->display) == 0);
++}
++
++static void client_connect(struct client *client) {
++	int fds[2];
++	assert(socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0, fds) == 0);
++	assert(wl_client_create(server, fds[0]) != NULL);
++	client->display = wl_display_connect_to_fd(fds[1]);
++	assert(client->display != NULL);
++	struct wl_registry *registry = wl_display_get_registry(client->display);
++	wl_registry_add_listener(registry, &registry_listener, client);
++	settle(client);
++	assert(client->head != NULL && client->done == 1);
++}
++
++static struct client_mode *find(struct client *client, int width, int height) {
++	struct client_mode *found = NULL;
++	for (size_t i = 0; i < client->modes_len; i++) {
++		struct client_mode *mode = &client->modes[i];
++		if (mode->width == width && mode->height == height && !mode->finished) {
++			assert(found == NULL);
++			found = mode;
++		}
++	}
++	return found;
++}
++
++static void publish(void) {
++	struct wlr_output_configuration_v1 *config = wlr_output_configuration_v1_create();
++	struct wlr_output_configuration_head_v1 *head =
++		wlr_output_configuration_head_v1_create(config, output);
++	head->state.enabled = true;
++	wlr_output_manager_v1_set_configuration(manager, config);
++}
++
++static void handle_apply(struct wl_listener *listener, void *data) {
++	struct wlr_output_configuration_v1 *config = data;
++	struct wlr_output_configuration_head_v1 *head =
++		wl_container_of(config->heads.next, head, link);
++	applied_mode = head->state.mode;
++	applied++;
++	wlr_output_configuration_v1_send_failed(config);
++	wlr_output_configuration_v1_destroy(config);
++}
++
++static void client_apply(struct client *client, struct client_mode *mode) {
++	struct zwlr_output_configuration_v1 *config =
++		zwlr_output_manager_v1_create_configuration(client->manager, client->serial);
++	struct zwlr_output_configuration_head_v1 *head =
++		zwlr_output_configuration_v1_enable_head(config, client->head);
++	zwlr_output_configuration_head_v1_set_mode(head, mode->proxy);
++	zwlr_output_configuration_v1_apply(config);
++	settle(client);
++}
++
++int main(void) {
++	server = wl_display_create();
++	loop = wl_display_get_event_loop(server);
++	struct wlr_backend *backend = wlr_headless_backend_create(loop);
++	assert(wlr_backend_start(backend));
++	output = wlr_headless_add_output(backend, 3456, 2160);
++	manager = wlr_output_manager_v1_create(server);
++	struct wl_listener apply = { .notify = handle_apply };
++	wl_signal_add(&manager->events.apply, &apply);
++
++	struct wlr_output_mode hidden = {
++		.width = 3456, .height = 2160, .refresh = 120000, .preferred = true };
++	struct wlr_output_mode shown = {
++		.width = 3456, .height = 2234, .refresh = 120000, .preferred = true };
++	struct wlr_output_mode shared = {
++		.width = 1920, .height = 1080, .refresh = 60000 };
++
++	wl_list_insert(output->modes.prev, &hidden.link);
++	wl_list_insert(output->modes.prev, &shared.link);
++	output->current_mode = &hidden;
++	publish();
++
++	struct client a = {0};
++	client_connect(&a);
++	assert(a.modes_len == 2);
++	struct client_mode *a_hidden = find(&a, 3456, 2160);
++	assert(a_hidden != NULL && a.current == a_hidden->proxy);
++
++	// Publishing the same thing again is not a change
++	publish();
++	settle(&a);
++	assert(a.done == 1 && a.modes_len == 2);
++
++	// The mode in use is replaced on the list by another one
++	wl_list_remove(&hidden.link);
++	wl_list_insert(&output->modes, &shown.link);
++
++	// A client which doesn't know yet can still ask for the old mode
++	client_apply(&a, a_hidden);
++	assert(applied == 1 && applied_mode == &hidden);
++
++	publish();
++	settle(&a);
++	assert(a.done == 2);
++	struct client_mode *a_shown = find(&a, 3456, 2234);
++	assert(a_shown != NULL && a_shown->preferred);
++	assert(!a_hidden->finished && a.current == a_hidden->proxy);
++
++	// A client binding now is told about the mode in use, too
++	struct client b = {0};
++	client_connect(&b);
++	assert(b.modes_len == 3);
++	assert(b.current == find(&b, 3456, 2160)->proxy);
++
++	// Once the output uses the new mode the old one is retired
++	output->current_mode = &shown;
++	publish();
++	settle(&a);
++	settle(&b);
++	assert(a.done == 3 && a.current == a_shown->proxy);
++	assert(a_hidden->finished && find(&a, 1920, 1080) != NULL);
++	assert(find(&b, 3456, 2160) == NULL);
++
++	// A retired mode object is inert, using it is not a protocol error
++	client_apply(&a, a_hidden);
++	assert(applied == 2 && applied_mode == NULL);
++
++	// The mode comes back as a new object
++	wl_list_remove(&shown.link);
++	wl_list_insert(&output->modes, &hidden.link);
++	output->current_mode = &hidden;
++	publish();
++	settle(&a);
++	assert(a_shown->finished);
++	assert(find(&a, 3456, 2160) != NULL && find(&a, 3456, 2160) != a_hidden);
++	assert(a.current == find(&a, 3456, 2160)->proxy);
++
++	printf("output management modes: OK\n");
++	fflush(stdout);
++	_exit(0);
++}
+diff --git a/types/wlr_output_management_v1.c b/types/wlr_output_management_v1.c
+index 6c20d16..54a88cd 100644
+--- a/types/wlr_output_management_v1.c
++++ b/types/wlr_output_management_v1.c
+@@ -113,6 +113,16 @@ static bool head_has_custom_mode_resource(
+ 	return false;
+ }
+ 
++static bool head_has_mode_resource(const struct wlr_output_head_v1 *head,
++		const struct wl_resource *wanted) {
++	struct wl_resource *resource;
++	wl_resource_for_each(resource, &head->mode_resources) {
++		if (resource == wanted) {
++			return true;
++		}
++	}
++	return false;
++}
+ 
+ static void config_head_destroy(
+ 		struct wlr_output_configuration_head_v1 *config_head) {
+@@ -191,12 +201,14 @@ static void config_head_handle_set_mode(struct wl_client *client,
+ 	// Mode can be NULL if the output uses a custom mode (in which case we
+ 	// expose a virtual mode with user data set to NULL).
+ 	struct wlr_output_mode *mode = mode_from_resource(mode_resource);
+-	struct wlr_output *output = config_head->state.output;
+ 
++	// Look for the resource instead of the mode: the backend may have
++	// withdrawn the mode without the client knowing yet.
+ 	bool found = mode == NULL;
+-	struct wlr_output_mode *m;
+-	wl_list_for_each(m, &output->modes, link) {
+-		if (mode == m) {
++	struct wlr_output_head_v1 *head;
++	wl_list_for_each(head, &config_head->config->manager->heads, link) {
++		if (head->state.output == config_head->state.output &&
++				head_has_mode_resource(head, mode_resource)) {
+ 			found = true;
+ 			break;
+ 		}
+@@ -735,6 +747,17 @@ static void send_mode_state(struct wl_resource *mode_resource,
+ 	}
+ }
+ 
++static bool output_has_mode(const struct wlr_output *output,
++		const struct wlr_output_mode *wanted) {
++	const struct wlr_output_mode *mode;
++	wl_list_for_each(mode, &output->modes, link) {
++		if (mode == wanted) {
++			return true;
++		}
++	}
++	return false;
++}
++
+ static void output_mode_handle_resource_destroy(struct wl_resource *resource) {
+ 	wl_list_remove(wl_resource_get_link(resource));
+ }
+@@ -771,6 +794,50 @@ static struct wl_resource *head_send_mode(struct wlr_output_head_v1 *head,
+ 	return mode_resource;
+ }
+ 
++// Sends a mode to the clients which don't have it yet.
++static bool head_send_missing_mode(struct wlr_output_head_v1 *head,
++		struct wlr_output_mode *mode) {
++	bool sent = false;
++	struct wl_resource *resource;
++	wl_resource_for_each(resource, &head->resources) {
++		struct wl_client *client = wl_resource_get_client(resource);
++		bool found = false;
++		struct wl_resource *mode_resource;
++		wl_resource_for_each(mode_resource, &head->mode_resources) {
++			if (wl_resource_get_client(mode_resource) == client &&
++					mode_from_resource(mode_resource) == mode) {
++				found = true;
++				break;
++			}
++		}
++		if (!found) {
++			head_send_mode(head, resource, mode);
++			sent = true;
++		}
++	}
++	return sent;
++}
++
++// Retires the modes which the output doesn't offer anymore. The current mode
++// is kept for as long as it is in use.
++static bool head_finish_withdrawn_modes(struct wlr_output_head_v1 *head) {
++	bool finished = false;
++	struct wl_resource *resource, *tmp;
++	wl_resource_for_each_safe(resource, tmp, &head->mode_resources) {
++		struct wlr_output_mode *mode = mode_from_resource(resource);
++		if (mode == NULL || mode == head->state.mode ||
++				output_has_mode(head->state.output, mode)) {
++			continue;
++		}
++		zwlr_output_mode_v1_send_finished(resource);
++		wl_list_remove(wl_resource_get_link(resource));
++		wl_list_init(wl_resource_get_link(resource));
++		wl_resource_set_user_data(resource, NULL); // make inert
++		finished = true;
++	}
++	return finished;
++}
++
+ // Sends new head state to a client.
+ static void head_send_state(struct wlr_output_head_v1 *head,
+ 		struct wl_resource *head_resource, uint32_t state) {
+@@ -895,6 +962,11 @@ static void manager_send_head(struct wlr_output_manager_v1 *manager,
+ 		head_send_mode(head, head_resource, mode);
+ 	}
+ 
++	if (head->state.mode != NULL && !output_has_mode(output, head->state.mode)) {
++		// The output still uses a mode it doesn't offer anymore
++		head_send_mode(head, head_resource, head->state.mode);
++	}
++
+ 	if (head->state.mode == NULL && head->state.enabled) {
+ 		// Output doesn't have a fixed mode set. Send a virtual one.
+ 		head_send_mode(head, head_resource, NULL);
+@@ -937,24 +1009,14 @@ static bool manager_update_head(struct wlr_output_manager_v1 *manager,
+ 
+ 	// If  a mode was added to wlr_output.modes we need to add the new mode
+ 	// to the wlr_output_head
++	bool modes_changed = false;
+ 	struct wlr_output_mode *mode;
+ 	wl_list_for_each(mode, &head->state.output->modes, link) {
+-		struct wl_resource *resource;
+-		wl_resource_for_each(resource, &head->resources) {
+-			struct wl_client *client = wl_resource_get_client(resource);
+-			bool found = false;
+-			struct wl_resource *mode_resource;
+-			wl_resource_for_each(mode_resource, &head->mode_resources) {
+-				if (wl_resource_get_client(mode_resource) == client &&
+-						mode_from_resource(mode_resource) == mode) {
+-					found = true;
+-					break;
+-				}
+-			}
+-			if (!found) {
+-				head_send_mode(head, resource, mode);
+-			}
+-		}
++		modes_changed |= head_send_missing_mode(head, mode);
++	}
++	if (next->mode != NULL) {
++		// The current mode may not be on the list anymore
++		modes_changed |= head_send_missing_mode(head, next->mode);
+ 	}
+ 
+ 	if (next->mode == NULL && next->enabled) {
+@@ -978,7 +1040,9 @@ static bool manager_update_head(struct wlr_output_manager_v1 *manager,
+ 		}
+ 	}
+ 
+-	return state != 0;
++	modes_changed |= head_finish_withdrawn_modes(head);
++
++	return state != 0 || modes_changed;
+ }
+ 
+ void wlr_output_manager_v1_set_configuration(

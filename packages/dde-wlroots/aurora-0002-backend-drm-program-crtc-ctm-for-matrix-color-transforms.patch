@@ -1,0 +1,378 @@
+From: aurora-silicon-dde <noreply@invalid>
+Date: Sat, 26 Dec 2026 01:00:00 -0300
+Subject: [PATCH] backend/drm: program the CRTC CTM for matrix color transforms
+
+The DRM backend only took 3x1D LUT color transforms, programmed as the
+GAMMA_LUT property. Some KMS drivers have no gamma LUT and offer a color
+matrix instead: the Apple Silicon display coprocessor exposes the CTM
+property of the CRTC and nothing else, and a compositor that wants a
+night light there has no other way to get one in hardware.
+
+Accept a matrix color transform (wlr_color_transform_init_matrix()) when
+the CRTC has a CTM property and program it as a struct drm_color_ctm blob
+in the same atomic commit as the frame, with both the atomic and the
+libliftoff interfaces.
+
+- A LUT goes to GAMMA_LUT and a matrix to CTM. Committing one resets the
+  other, and committing no color transform resets both.
+- CTM is part of every commit, like GAMMA_LUT, so a matrix left behind by
+  a previous DRM master is cleared by the first commit.
+- A matrix for a CRTC without CTM, or with the legacy interface, fails the
+  commit, test commits included. A compositor can find out whether an
+  output takes a matrix by testing an identity matrix.
+
+The coefficients of struct drm_color_ctm are S31.32 sign-magnitude, not
+two's complement. test/test_drm_ctm.c checks the conversion and builds on
+its own; it is not wired into the CMake build.
+---
+ backend/drm/atomic.c             | 56 ++++++++++++++++++++++++-
+ backend/drm/drm.c                | 27 +++++++++---
+ backend/drm/libliftoff.c         |  3 ++
+ backend/drm/properties.c         |  1 +
+ include/backend/drm/drm.h        |  2 +
+ include/backend/drm/properties.h |  1 +
+ include/backend/drm/util.h       | 26 ++++++++++++
+ test/test_drm_ctm.c              | 70 ++++++++++++++++++++++++++++++++
+ 8 files changed, 179 insertions(+), 7 deletions(-)
+ create mode 100644 test/test_drm_ctm.c
+
+diff --git a/backend/drm/atomic.c b/backend/drm/atomic.c
+index ccab795..dc67773 100644
+--- a/backend/drm/atomic.c
++++ b/backend/drm/atomic.c
+@@ -153,6 +153,29 @@ static bool create_gamma_lut_blob(struct wlr_drm_backend *drm,
+ 	return true;
+ }
+ 
++// matrix is NULL to reset the CTM, or points to 9 row-major coefficients
++static bool create_ctm_blob(struct wlr_drm_backend *drm,
++		const float *matrix, uint32_t *blob_id) {
++	if (matrix == NULL) {
++		*blob_id = 0;
++		return true;
++	}
++
++	// struct drm_color_ctm uses the same layout:
++	// out[i] = sum(matrix[3 * i + j] * in[j])
++	struct drm_color_ctm ctm = {0};
++	for (size_t i = 0; i < 9; i++) {
++		ctm.matrix[i] = drm_ctm_coeff_from_double(matrix[i]);
++	}
++
++	if (drmModeCreatePropertyBlob(drm->fd, &ctm, sizeof(ctm), blob_id) != 0) {
++		wlr_log_errno(WLR_ERROR, "Unable to create CTM property blob");
++		return false;
++	}
++
++	return true;
++}
++
+ bool create_fb_damage_clips_blob(struct wlr_drm_backend *drm,
+ 		int width, int height, const pixman_region32_t *damage, uint32_t *blob_id) {
+ 	pixman_region32_t clipped;
+@@ -331,16 +354,32 @@ bool drm_atomic_connector_prepare(struct wlr_drm_connector_state *state, bool mo
+ 	}
+ 
+ 	uint32_t gamma_lut = crtc->gamma_lut;
++	uint32_t ctm = crtc->ctm;
+ 	if (state->base->committed & WLR_OUTPUT_STATE_COLOR_TRANSFORM) {
++		// A color transform is either a 3x1D LUT, programmed as GAMMA_LUT, or
++		// a 3x3 matrix, programmed as CTM. Committing one resets the other,
++		// and committing NULL resets both.
+ 		size_t dim = 0;
+ 		uint16_t *lut = NULL;
+-		if (state->base->color_transform != NULL) {
++		const float *matrix = NULL;
++		struct wlr_color_transform *color_transform = state->base->color_transform;
++		if (color_transform != NULL && color_transform->type == COLOR_TRANSFORM_MATRIX) {
++			struct wlr_color_transform_matrix *tr =
++				wl_container_of(color_transform, tr, base);
++			matrix = tr->matrix;
++		} else if (color_transform != NULL) {
+ 			struct wlr_color_transform_lut_3x1d *tr =
+-				color_transform_lut_3x1d_from_base(state->base->color_transform);
++				color_transform_lut_3x1d_from_base(color_transform);
+ 			dim = tr->dim;
+ 			lut = tr->lut_3x1d;
+ 		}
+ 
++		if (matrix != NULL && crtc->props.ctm == 0) {
++			wlr_drm_conn_log(conn, WLR_DEBUG,
++				"Color transform not supported: CRTC has no CTM");
++			return false;
++		}
++
+ 		if (crtc->props.gamma_lut != 0) {
+ 			if (!create_gamma_lut_blob(drm, dim, lut, &gamma_lut)) {
+ 				return false;
+@@ -358,6 +397,13 @@ bool drm_atomic_connector_prepare(struct wlr_drm_connector_state *state, bool mo
+ 			return false;
+ 		}
+ 		// Resetting the gamma LUT of a CRTC without one is a no-op
++
++		if (crtc->props.ctm != 0 && !create_ctm_blob(drm, matrix, &ctm)) {
++			if (gamma_lut != crtc->gamma_lut) {
++				drmModeDestroyPropertyBlob(drm->fd, gamma_lut);
++			}
++			return false;
++		}
+ 	}
+ 
+ 	uint32_t fb_damage_clips = 0;
+@@ -400,6 +446,7 @@ bool drm_atomic_connector_prepare(struct wlr_drm_connector_state *state, bool mo
+ 
+ 	state->mode_id = mode_id;
+ 	state->gamma_lut = gamma_lut;
++	state->ctm = ctm;
+ 	state->fb_damage_clips = fb_damage_clips;
+ 	state->primary_in_fence_fd = in_fence_fd;
+ 	state->vrr_enabled = vrr_enabled;
+@@ -419,6 +466,7 @@ void drm_atomic_connector_apply_commit(struct wlr_drm_connector_state *state) {
+ 	crtc->own_mode_id = true;
+ 	commit_blob(drm, &crtc->mode_id, state->mode_id);
+ 	commit_blob(drm, &crtc->gamma_lut, state->gamma_lut);
++	commit_blob(drm, &crtc->ctm, state->ctm);
+ 	commit_blob(drm, &conn->hdr_output_metadata, state->hdr_output_metadata);
+ 
+ 	conn->output.adaptive_sync_status = state->vrr_enabled ?
+@@ -439,6 +487,7 @@ void drm_atomic_connector_rollback_commit(struct wlr_drm_connector_state *state)
+ 
+ 	rollback_blob(drm, &crtc->mode_id, state->mode_id);
+ 	rollback_blob(drm, &crtc->gamma_lut, state->gamma_lut);
++	rollback_blob(drm, &crtc->ctm, state->ctm);
+ 	rollback_blob(drm, &conn->hdr_output_metadata, state->hdr_output_metadata);
+ 
+ 	destroy_blob(drm, state->fb_damage_clips);
+@@ -527,6 +576,9 @@ static void atomic_connector_add(struct atomic *atom,
+ 		if (crtc->props.gamma_lut != 0) {
+ 			atomic_add(atom, crtc->id, crtc->props.gamma_lut, state->gamma_lut);
+ 		}
++		if (crtc->props.ctm != 0) {
++			atomic_add(atom, crtc->id, crtc->props.ctm, state->ctm);
++		}
+ 		if (crtc->props.vrr_enabled != 0) {
+ 			atomic_add(atom, crtc->id, crtc->props.vrr_enabled, state->vrr_enabled);
+ 		}
+diff --git a/backend/drm/drm.c b/backend/drm/drm.c
+index 8229614..fb22e43 100644
+--- a/backend/drm/drm.c
++++ b/backend/drm/drm.c
+@@ -400,6 +400,9 @@ void finish_drm_resources(struct wlr_drm_backend *drm) {
+ 		if (crtc->gamma_lut) {
+ 			drmModeDestroyPropertyBlob(drm->fd, crtc->gamma_lut);
+ 		}
++		if (crtc->ctm) {
++			drmModeDestroyPropertyBlob(drm->fd, crtc->ctm);
++		}
+ 	}
+ 
+ 	free(drm->crtcs);
+@@ -879,11 +882,25 @@ static bool drm_connector_prepare(struct wlr_drm_connector_state *conn_state, bo
+ 		}
+ 	}
+ 
+-	if ((state->committed & WLR_OUTPUT_STATE_COLOR_TRANSFORM) && state->color_transform != NULL &&
+-			state->color_transform->type != COLOR_TRANSFORM_LUT_3X1D) {
+-		wlr_drm_conn_log(conn, WLR_DEBUG,
+-			"Only 3x1D LUT color transforms are supported");
+-		return false;
++	if ((state->committed & WLR_OUTPUT_STATE_COLOR_TRANSFORM) && state->color_transform != NULL) {
++		switch (state->color_transform->type) {
++		case COLOR_TRANSFORM_LUT_3X1D:
++			break;
++		case COLOR_TRANSFORM_MATRIX:
++			// Programmed as the CRTC CTM. The legacy interface has no code
++			// path for it; whether the CRTC has the property is checked
++			// once a CRTC is known, in drm_atomic_connector_prepare().
++			if (conn->backend->iface == &legacy_iface) {
++				wlr_drm_conn_log(conn, WLR_DEBUG,
++					"Matrix color transforms need atomic modesetting");
++				return false;
++			}
++			break;
++		default:
++			wlr_drm_conn_log(conn, WLR_DEBUG,
++				"Only 3x1D LUT and matrix color transforms are supported");
++			return false;
++		}
+ 	}
+ 
+ 	if ((state->committed & WLR_OUTPUT_STATE_IMAGE_DESCRIPTION) &&
+diff --git a/backend/drm/libliftoff.c b/backend/drm/libliftoff.c
+index d966e2d..850065c 100644
+--- a/backend/drm/libliftoff.c
++++ b/backend/drm/libliftoff.c
+@@ -336,6 +336,9 @@ static bool add_connector(drmModeAtomicReq *req,
+ 		if (crtc->props.gamma_lut != 0) {
+ 			ok = ok && add_prop(req, crtc->id, crtc->props.gamma_lut, state->gamma_lut);
+ 		}
++		if (crtc->props.ctm != 0) {
++			ok = ok && add_prop(req, crtc->id, crtc->props.ctm, state->ctm);
++		}
+ 		if (crtc->props.vrr_enabled != 0) {
+ 			ok = ok && add_prop(req, crtc->id, crtc->props.vrr_enabled, state->vrr_enabled);
+ 		}
+diff --git a/backend/drm/properties.c b/backend/drm/properties.c
+index 3140239..520579c 100644
+--- a/backend/drm/properties.c
++++ b/backend/drm/properties.c
+@@ -40,6 +40,7 @@ static const struct prop_info connector_info[] = {
+ static const struct prop_info crtc_info[] = {
+ #define INDEX(name) (offsetof(struct wlr_drm_crtc_props, name) / sizeof(uint32_t))
+ 	{ "ACTIVE", INDEX(active) },
++	{ "CTM", INDEX(ctm) },
+ 	{ "GAMMA_LUT", INDEX(gamma_lut) },
+ 	{ "GAMMA_LUT_SIZE", INDEX(gamma_lut_size) },
+ 	{ "MODE_ID", INDEX(mode_id) },
+diff --git a/include/backend/drm/drm.h b/include/backend/drm/drm.h
+index a8c5e07..14fd25b 100644
+--- a/include/backend/drm/drm.h
++++ b/include/backend/drm/drm.h
+@@ -78,6 +78,7 @@ struct wlr_drm_crtc {
+ 	bool own_mode_id;
+ 	uint32_t mode_id;
+ 	uint32_t gamma_lut;
++	uint32_t ctm;
+ 
+ 	// Legacy only
+ 	int legacy_gamma_size;
+@@ -159,6 +160,7 @@ struct wlr_drm_connector_state {
+ 	// used by atomic
+ 	uint32_t mode_id;
+ 	uint32_t gamma_lut;
++	uint32_t ctm;
+ 	uint32_t fb_damage_clips;
+ 	int primary_in_fence_fd;
+ 	bool vrr_enabled;
+diff --git a/include/backend/drm/properties.h b/include/backend/drm/properties.h
+index c02d655..911a7ba 100644
+--- a/include/backend/drm/properties.h
++++ b/include/backend/drm/properties.h
+@@ -35,6 +35,7 @@ struct wlr_drm_crtc_props {
+ 	uint32_t vrr_enabled;
+ 	uint32_t gamma_lut;
+ 	uint32_t gamma_lut_size;
++	uint32_t ctm;
+ 
+ 	// atomic-modesetting only
+ 
+diff --git a/include/backend/drm/util.h b/include/backend/drm/util.h
+index 9ba5f43..4c64cdd 100644
+--- a/include/backend/drm/util.h
++++ b/include/backend/drm/util.h
+@@ -1,6 +1,7 @@
+ #ifndef BACKEND_DRM_UTIL_H
+ #define BACKEND_DRM_UTIL_H
+ 
++#include <stdbool.h>
+ #include <stdint.h>
+ #include <xf86drm.h>
+ #include <xf86drmMode.h>
+@@ -18,6 +19,31 @@ const char *drm_connector_status_str(drmModeConnection status);
+ void generate_cvt_mode(drmModeModeInfo *mode, int hdisplay, int vdisplay,
+ 	float vrefresh);
+ 
++/**
++ * Converts a color matrix coefficient to the fixed-point format of struct
++ * drm_color_ctm: S31.32 sign-magnitude, i.e. bit 63 is the sign and the low
++ * 63 bits hold the absolute value scaled by 2^32. This is not two's
++ * complement.
++ *
++ * Values out of range are clamped and NaN is mapped to zero.
++ */
++static inline uint64_t drm_ctm_coeff_from_double(double value) {
++	const uint64_t sign_bit = UINT64_C(1) << 63;
++	const uint64_t max_magnitude = sign_bit - 1;
++
++	if (value != value) {
++		return 0;
++	}
++
++	bool negative = value < 0;
++	double scaled = (negative ? -value : value) * 4294967296.0 + 0.5;
++	uint64_t magnitude =
++		scaled >= 9223372036854775808.0 ? max_magnitude : (uint64_t)scaled;
++
++	// Never emit a negative zero
++	return negative && magnitude != 0 ? sign_bit | magnitude : magnitude;
++}
++
+ // Part of match_connectors_with_crtcs
+ #define UNMATCHED ((uint32_t)-1)
+ 
+diff --git a/test/test_drm_ctm.c b/test/test_drm_ctm.c
+new file mode 100644
+index 0000000..fc5f56a
+--- /dev/null
++++ b/test/test_drm_ctm.c
+@@ -0,0 +1,70 @@
++// Checks the conversion of color matrix coefficients to the S31.32
++// sign-magnitude fixed-point format of struct drm_color_ctm.
++//
++// Standalone on purpose, it only needs the libdrm headers:
++//   cc -std=c11 -Iinclude $(pkg-config --cflags libdrm) test/test_drm_ctm.c
++#include <assert.h>
++#include <inttypes.h>
++#include <math.h>
++#include <stdio.h>
++#include "backend/drm/util.h"
++
++#define ONE (UINT64_C(1) << 32)
++#define SIGN (UINT64_C(1) << 63)
++
++// Reference decoder: what the kernel reads back from a coefficient
++static double decode(uint64_t coeff) {
++	double magnitude = (double)(coeff & ~SIGN) / 4294967296.0;
++	return coeff & SIGN ? -magnitude : magnitude;
++}
++
++static void check(double value, uint64_t expected) {
++	uint64_t got = drm_ctm_coeff_from_double(value);
++	if (got != expected) {
++		fprintf(stderr, "%g: got 0x%016" PRIx64 ", expected 0x%016" PRIx64 "\n",
++			value, got, expected);
++		assert(got == expected);
++	}
++}
++
++int main(void) {
++	// Identity and plain fractions
++	check(0.0, 0);
++	check(1.0, ONE);
++	check(0.5, ONE / 2);
++	check(0.25, ONE / 4);
++	check(2.0, 2 * ONE);
++
++	// Negative values set the sign bit and keep the magnitude: this is not
++	// two's complement, where -1.0 would be 0xffffffff00000000
++	check(-1.0, SIGN | ONE);
++	check(-0.5, SIGN | (ONE / 2));
++	assert(drm_ctm_coeff_from_double(-1.0) != (uint64_t)-(int64_t)ONE);
++
++	// No negative zero, whether given or produced by rounding
++	check(-0.0, 0);
++	check(-1e-12, 0);
++	check(1e-12, 0);
++
++	// Rounds to nearest: 2^-33 is half of the smallest step
++	check(1.0 / 8589934592.0, 1);
++	check(1.0 / 4294967296.0, 1);
++
++	// Out of range and invalid input
++	check(1e30, SIGN - 1);
++	check(-1e30, SIGN | (SIGN - 1));
++	check(INFINITY, SIGN - 1);
++	check(-INFINITY, SIGN | (SIGN - 1));
++	check(NAN, 0);
++
++	// Round trip of typical night light gains, as single precision floats
++	// like struct wlr_color_transform_matrix stores them
++	const float gains[] = { 1.0f, 0.8f, 0.71976951f, 0.42322816f, 0.0f, -0.25f };
++	for (size_t i = 0; i < sizeof(gains) / sizeof(gains[0]); i++) {
++		double decoded = decode(drm_ctm_coeff_from_double(gains[i]));
++		assert(fabs(decoded - (double)gains[i]) <= 1.0 / 4294967296.0);
++	}
++
++	printf("test_drm_ctm: ok\n");
++	return 0;
++}
