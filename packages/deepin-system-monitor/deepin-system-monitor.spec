@@ -1,6 +1,6 @@
 Name:           deepin-system-monitor
 Version:        6.5.53
-Release:        1%{?dist}.aurora3
+Release:        1%{?dist}.aurora4
 Summary:        System monitor for the Deepin desktop environment
 
 License:        GPL-3.0-or-later AND MIT AND LGPL-3.0-or-later
@@ -106,6 +106,10 @@ system load in the panel.
 %{_datadir}/polkit-1/actions/org.deepin.deepin-system-monitor-system-server.policy
 
 %changelog
+* Sat Dec 26 2026 aurora-silicon-dde <noreply@invalid> - 6.5.53-1.aurora4
+- Compact view: a usage graph of the GPU beside the CPU's, where the GPU
+  driver reports the usage (agx_stats). A click on it opens the Sensors page.
+
 * Sat Dec 26 2026 aurora-silicon-dde <noreply@invalid> - 6.5.53-1.aurora3
 - Sensors page: where the GPU driver has no busy time counter (M1 and M2 on
   GPU firmware 27.2), read agx_stats every 73 ms while the page is shown and

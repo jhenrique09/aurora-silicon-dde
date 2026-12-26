@@ -32,31 +32,56 @@ last power tick, a few milliseconds each, and a GPU that draws a
 desktop is off in a third of them: the page reads them every 73 ms
 while it is shown and shows the average since the last refresh.
 
+Where the GPU reports its usage, the compact view on the left has a
+graph of it beside the CPU's: the two share the row the CPU's had, and
+a click on it opens the Sensors page.  A kernel whose driver has no
+usage figure leaves the row to the CPU.
+
 The sensors are read when the monitor refreshes and only while one of
-the two pages is shown.
+the two pages is shown; the graph reads the GPU alone.
 
 Tested with the sysfs files of a MacBook Pro (16-inch, M1 Max, 2021),
 which the unit test carries.  The parsing of agx_stats is tested with
 samples in the format the driver writes.
 ---
- deepin-system-monitor-main/CMakeLists.txt     |   4 +
+ deepin-system-monitor-main/CMakeLists.txt     |   6 +
+ .../compact_gpu_monitor.cpp                   | 224 +++++
+ .../compact_gpu_monitor.h                     |  68 ++
  .../gui/cpu_summary_view_widget.cpp           |  16 +
  .../gui/cpu_summary_view_widget.h             |  11 +
- .../gui/detail_view_stacked_widget.cpp        |  31 +
+ .../gui/detail_view_stacked_widget.cpp        |  42 +
  .../gui/detail_view_stacked_widget.h          |   2 +
- .../gui/sensor_detail_view_widget.cpp         | 276 ++++++
+ .../gui/monitor_compact_view.cpp              |  31 +-
+ .../gui/monitor_compact_view.h                |  10 +
+ .../gui/sensor_detail_view_widget.cpp         | 276 +++++
  .../gui/sensor_detail_view_widget.h           | 104 ++
- .../system/hwmon_sensors.cpp                  | 661 +++++++++++++
- .../system/hwmon_sensors.h                    | 146 +++
- tests/CMakeLists.txt                          |   7 +
- .../system/ut_hwmon_sensors.cpp               | 922 ++++++++++++++++++
- 11 files changed, 2180 insertions(+)
+ .../system/hwmon_sensors.cpp                  | 678 +++++++++++++
+ .../system/hwmon_sensors.h                    | 150 +++
+ tests/CMakeLists.txt                          |   9 +
+ .../system/ut_hwmon_sensors.cpp               | 951 ++++++++++++++++++
+ 15 files changed, 2577 insertions(+), 1 deletion(-)
 
 diff --git a/deepin-system-monitor-main/CMakeLists.txt b/deepin-system-monitor-main/CMakeLists.txt
-index 1ebe14f..b87171a 100644
+index 1ebe14f..4f9c7f8 100644
 --- a/deepin-system-monitor-main/CMakeLists.txt
 +++ b/deepin-system-monitor-main/CMakeLists.txt
-@@ -248,6 +248,7 @@ set(HPP_GUI
+@@ -87,6 +87,7 @@ set(HPP_GLOBAL
+     memory_monitor.h
+     network_monitor.h
+     compact_cpu_monitor.h
++    compact_gpu_monitor.h
+     compact_memory_monitor.h
+     compact_network_monitor.h
+     compact_disk_monitor.h
+@@ -103,6 +104,7 @@ set(CPP_GLOBAL
+     memory_monitor.cpp
+     network_monitor.cpp
+     compact_cpu_monitor.cpp
++    compact_gpu_monitor.cpp
+     compact_memory_monitor.cpp
+     compact_network_monitor.cpp
+     compact_disk_monitor.cpp
+@@ -248,6 +250,7 @@ set(HPP_GUI
      gui/accounts_widget.h
      gui/onlineicon.h
      gui/user_list_view.h
@@ -64,7 +89,7 @@ index 1ebe14f..b87171a 100644
  )
  set(CPP_GUI
      gui/base/base_detail_item_delegate.cpp
-@@ -295,6 +296,7 @@ set(CPP_GUI
+@@ -295,6 +298,7 @@ set(CPP_GUI
      gui/accounts_widget.cpp
      gui/onlineicon.cpp
      gui/user_list_view.cpp
@@ -72,7 +97,7 @@ index 1ebe14f..b87171a 100644
  )
  
  set(HPP_PROCESS
-@@ -377,6 +379,7 @@ set(HPP_SYSTEM
+@@ -377,6 +381,7 @@ set(HPP_SYSTEM
      system/wireless.h
      system/diskio_info.h
      system/net_info.h
@@ -80,7 +105,7 @@ index 1ebe14f..b87171a 100644
  )
  set(CPP_SYSTEM
      system/system_monitor.cpp
-@@ -405,6 +408,7 @@ set(CPP_SYSTEM
+@@ -405,6 +410,7 @@ set(CPP_SYSTEM
      system/wireless.cpp
      system/diskio_info.cpp
      system/net_info.cpp
@@ -88,6 +113,310 @@ index 1ebe14f..b87171a 100644
  )
  
  set(HPP_WM
+diff --git a/deepin-system-monitor-main/compact_gpu_monitor.cpp b/deepin-system-monitor-main/compact_gpu_monitor.cpp
+new file mode 100644
+index 0000000..7864f33
+--- /dev/null
++++ b/deepin-system-monitor-main/compact_gpu_monitor.cpp
+@@ -0,0 +1,224 @@
++// SPDX-FileCopyrightText: 2026 aurora-silicon-dde contributors
++//
++// SPDX-License-Identifier: GPL-3.0-or-later
++
++#include "compact_gpu_monitor.h"
++
++#include "common/common.h"
++#include "system/system_monitor.h"
++
++#include <DApplication>
++#include <DGuiApplicationHelper>
++#include <DPalette>
++
++#include <QMouseEvent>
++#include <QPainter>
++#include <QPainterPath>
++#include <QTimer>
++#include <QtMath>
++
++DWIDGET_USE_NAMESPACE
++DGUI_USE_NAMESPACE
++using namespace core::system;
++
++CompactGpuMonitor::CompactGpuMonitor(QWidget *parent)
++    : QWidget(parent)
++    , m_sampler(new QTimer(this))
++{
++    const int width = common::getStatusBarMaxWidth();
++    setFixedWidth(width);
++    setFixedHeight(160);
++
++    // as many points as the CPU graph, which may be twice as wide
++    m_pointsNumber = int(width / 10);
++    for (int i = 0; i < m_pointsNumber; i++)
++        m_usage.append(0);
++
++    m_sensors.scanGpus();
++
++    // Not a divisor of the frame time of a 60 or 120 Hz display: readings in
++    // step with the frames would all meet the same part of a frame.
++    m_sampler->setInterval(73);
++    connect(m_sampler, &QTimer::timeout, this, [this]() {
++        if (!m_sensors.sampleGpus())
++            m_sampler->stop();
++    });
++
++    connect(SystemMonitor::instance(), &SystemMonitor::statInfoUpdated, this, &CompactGpuMonitor::updateStatus);
++
++    changeFont(DApplication::font());
++    connect(dynamic_cast<QGuiApplication *>(DApplication::instance()), &DApplication::fontChanged,
++            this, &CompactGpuMonitor::changeFont);
++
++    updateStatus();
++}
++
++bool CompactGpuMonitor::isAvailable() const
++{
++    return m_available;
++}
++
++void CompactGpuMonitor::updateStatus()
++{
++    if (m_sensors.gpus().isEmpty())
++        return;
++
++    m_sensors.refreshGpus();
++
++    // the first GPU: there is one on every machine that has this driver
++    const AgxGpu &gpu = m_sensors.gpus().first();
++    if (gpu.hasUsage) {
++        m_percent = gpu.usage;
++        if (!m_available) {
++            m_available = true;
++            emit availableChanged(true);
++        }
++    } else if (!m_available) {
++        return;
++    }
++    // A refresh without a figure, when all its readings were stale, repeats
++    // the last one: the graph keeps the pace of the CPU's.
++    m_usage.append(m_percent / 100.0);
++    while (m_usage.size() > m_pointsNumber)
++        m_usage.removeFirst();
++
++    // the first refresh tells whether the GPU needs the readings in between
++    if (isVisible() && !m_sampler->isActive())
++        m_sampler->start();
++
++    update();
++}
++
++void CompactGpuMonitor::showEvent(QShowEvent *event)
++{
++    QWidget::showEvent(event);
++    m_sampler->start();
++}
++
++void CompactGpuMonitor::hideEvent(QHideEvent *event)
++{
++    m_sampler->stop();
++    QWidget::hideEvent(event);
++}
++
++void CompactGpuMonitor::paintEvent(QPaintEvent *)
++{
++    QPainter painter(this);
++    painter.setRenderHint(QPainter::Antialiasing);
++
++    // the colors, sizes and grid of CompactCpuMonitor
++    const auto palette = DGuiApplicationHelper::instance()->applicationPalette();
++    QColor frameColor = palette.color(DPalette::TextTips);
++    frameColor.setAlphaF(0.3);
++#ifndef THEME_FALLBACK_COLOR
++    const QColor titleColor = palette.color(DPalette::TextTitle);
++#else
++    const QColor titleColor = palette.color(DPalette::Text);
++#endif
++    const QColor statColor = palette.color(DPalette::TextTips);
++    const QColor gpuColor {"#C362FF"};
++
++    const int spacing = 4;
++    const QFontMetrics fm(m_titleFont);
++    const QFontMetrics fmStat(m_statFont);
++
++    const QString title = DApplication::translate("Process.Graph.View", "GPU");
++    const QString stat = QString::number(m_percent, 'f', 1).append('%');
++
++    const QRect titleRect(m_pointerRadius * 2 + spacing - 2, 0, fm.horizontalAdvance(title), fm.height() + 4);
++    const QRect sectionRect(0, titleRect.y() + qCeil((titleRect.height() - m_pointerRadius) / 2.),
++                            m_pointerRadius, m_pointerRadius);
++    const QRect statRect(titleRect.x() + titleRect.width() + spacing, titleRect.y(),
++                         fmStat.horizontalAdvance(stat), fmStat.height() + 4);
++
++    QPainterPath section;
++    section.addRoundedRect(sectionRect, m_pointerRadius, m_pointerRadius);
++    painter.fillPath(section, gpuColor);
++
++    painter.setPen(titleColor);
++    painter.setFont(m_titleFont);
++    painter.drawText(titleRect, Qt::AlignLeft | Qt::AlignVCenter, title);
++
++    painter.setPen(statColor);
++    painter.setFont(m_statFont);
++    painter.drawText(statRect, Qt::AlignLeft | Qt::AlignVCenter, stat);
++
++    // frame
++    const int penSize = 1;
++    QPen framePen;
++    framePen.setColor(frameColor);
++    framePen.setWidth(penSize);
++    painter.setPen(framePen);
++
++    const int gridX = rect().x() + penSize;
++    const int gridY = titleRect.y() + titleRect.height() + 10;
++    const int gridWidth =
++        rect().width() - 3 - ((rect().width() - 3 - penSize) % (m_gridSize + penSize)) - penSize;
++    const int gridHeight = m_renderMaxHeight + 8 * penSize;
++
++    painter.setRenderHint(QPainter::Antialiasing, false);
++    const QRect gridFrame(gridX, gridY, gridWidth, gridHeight);
++    painter.drawRect(gridFrame);
++
++    // grid
++    QPen gridPen;
++    gridPen.setDashPattern({2, 2});
++    gridPen.setColor(frameColor);
++    gridPen.setWidth(0);
++    painter.setPen(gridPen);
++
++    for (int x = gridX + m_gridSize + penSize; x < gridX + gridWidth; x += m_gridSize + penSize)
++        painter.drawLine(x, gridY + 1, x, gridY + gridHeight - 1);
++    for (int y = gridY + m_gridSize + penSize; y < gridY + gridHeight; y += m_gridSize + penSize)
++        painter.drawLine(gridX + 1, y, gridX + gridWidth - 1, y);
++
++    painter.setRenderHint(QPainter::Antialiasing, true);
++
++    // the curve, from the newest point on the right
++    QPainterPath clip;
++    clip.addRect(gridFrame);
++    painter.setClipPath(clip);
++    painter.translate(gridFrame.x(), gridFrame.y());
++
++    const int drawWidth = gridFrame.width() - penSize * 2;
++    const int drawHeight = gridFrame.height() - penSize * 2;
++    const qreal offsetX = drawWidth + penSize;
++    const qreal deltaX = drawWidth * 1.0 / (m_pointsNumber - 3);
++    auto yOf = [&](int point) {
++        return (1.0 - qBound(0.0, m_usage.at(point), 1.0)) * drawHeight + penSize + 0.5;
++    };
++
++    painter.setPen(QPen(gpuColor, 1.2, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
++    QPainterPath curve;
++    const int last = m_usage.size() - 1;
++    curve.moveTo(offsetX, yOf(last));
++    for (int j = last - 1; j >= 0; j--) {
++        const qreal x = offsetX - (last - j) * deltaX;
++        curve.cubicTo(x + 0.5 * deltaX, yOf(j + 1), x + 0.5 * deltaX, yOf(j), x, yOf(j));
++    }
++    painter.drawPath(curve);
++
++    setFixedHeight(gridFrame.y() + gridFrame.height() + penSize);
++}
++
++void CompactGpuMonitor::changeFont(const QFont &font)
++{
++    m_titleFont = font;
++    m_titleFont.setWeight(QFont::Medium);
++    m_titleFont.setPointSizeF(m_titleFont.pointSizeF() - 1);
++    m_statFont = font;
++    m_statFont.setPointSizeF(m_statFont.pointSizeF() - 1);
++    update();
++}
++
++void CompactGpuMonitor::mouseReleaseEvent(QMouseEvent *event)
++{
++    if (event->button() == Qt::LeftButton)
++        emit clicked("MSG_GPU");
++}
++
++void CompactGpuMonitor::mouseMoveEvent(QMouseEvent *event)
++{
++    // as the other graphs: dragging one does not move the window
++    Q_UNUSED(event);
++}
+diff --git a/deepin-system-monitor-main/compact_gpu_monitor.h b/deepin-system-monitor-main/compact_gpu_monitor.h
+new file mode 100644
+index 0000000..8cd09bb
+--- /dev/null
++++ b/deepin-system-monitor-main/compact_gpu_monitor.h
+@@ -0,0 +1,68 @@
++// SPDX-FileCopyrightText: 2026 aurora-silicon-dde contributors
++//
++// SPDX-License-Identifier: GPL-3.0-or-later
++
++#ifndef COMPACTGPUMONITOR_H
++#define COMPACTGPUMONITOR_H
++
++#include "system/hwmon_sensors.h"
++
++#include <QList>
++#include <QWidget>
++
++class QTimer;
++
++/**
++ * @brief Usage graph of the GPU, for the compact view, beside the CPU's
++ *
++ * Only the Apple AGX GPU has a usage figure (agx_stats). The widget tells
++ * with availableChanged() whether there is one to show: a kernel whose
++ * driver does not report the usage leaves the row to the CPU.
++ */
++class CompactGpuMonitor : public QWidget
++{
++    Q_OBJECT
++
++public:
++    explicit CompactGpuMonitor(QWidget *parent = nullptr);
++
++    // whether the GPU has reported a usage figure
++    bool isAvailable() const;
++
++signals:
++    void availableChanged(bool available);
++    void clicked(QString msgCode);
++
++public slots:
++    void updateStatus();
++
++protected:
++    void paintEvent(QPaintEvent *event) override;
++    void showEvent(QShowEvent *event) override;
++    void hideEvent(QHideEvent *event) override;
++    void mouseReleaseEvent(QMouseEvent *event) override;
++    void mouseMoveEvent(QMouseEvent *event) override;
++
++private:
++    void changeFont(const QFont &font);
++
++private:
++    core::system::HwmonSensors m_sensors;
++    // reads the GPU between two refreshes, while the graph is shown
++    QTimer *m_sampler;
++    bool m_available {false};
++
++    // share of the time the GPU was busy, 0 to 1, oldest first
++    QList<qreal> m_usage;
++    double m_percent {0};
++
++    int m_renderMaxHeight {80};
++    int m_gridSize {10};
++    int m_pointsNumber {25};
++    int m_pointerRadius {6};
++
++    QFont m_titleFont;
++    QFont m_statFont;
++};
++
++#endif // COMPACTGPUMONITOR_H
 diff --git a/deepin-system-monitor-main/gui/cpu_summary_view_widget.cpp b/deepin-system-monitor-main/gui/cpu_summary_view_widget.cpp
 index 34b9de4..19b9af7 100644
 --- a/deepin-system-monitor-main/gui/cpu_summary_view_widget.cpp
@@ -176,7 +505,7 @@ index ca04e26..c448014 100644
      void onModelUpdated();
  
 diff --git a/deepin-system-monitor-main/gui/detail_view_stacked_widget.cpp b/deepin-system-monitor-main/gui/detail_view_stacked_widget.cpp
-index 00cc924..45a05fc 100644
+index 00cc924..2a5a1a8 100644
 --- a/deepin-system-monitor-main/gui/detail_view_stacked_widget.cpp
 +++ b/deepin-system-monitor-main/gui/detail_view_stacked_widget.cpp
 @@ -8,6 +8,8 @@
@@ -199,7 +528,25 @@ index 00cc924..45a05fc 100644
  }
  
  void DetailViewStackedWidget::addProcessWidget(QWidget *processWidget)
-@@ -156,6 +162,13 @@ void DetailViewStackedWidget::onDetailInfoClicked()
+@@ -127,6 +133,17 @@ void DetailViewStackedWidget::onDbusSendMsgChangeDetailInfoWidget(QString msgCod
+         }
+         return;
+     }
++
++    // the GPU has no page of its own: its figures are on the Sensors page
++    if (msgCode.compare(QString("MSG_GPU"), Qt::CaseInsensitive) == 0) {
++        qCDebug(app) << "Switching to Sensors page";
++        if (m_sensorDetailWidget == nullptr) {
++            m_sensorDetailWidget = new SensorDetailViewWidget(this);
++            this->insertWidget(5, m_sensorDetailWidget);
++        }
++        this->setCurrent(m_sensorDetailWidget);
++        return;
++    }
+ }
+ 
+ void DetailViewStackedWidget::onDetailInfoClicked()
+@@ -156,6 +173,13 @@ void DetailViewStackedWidget::onDetailInfoClicked()
              this->insertWidget(4, m_blockDevDetailWidget);
          }
          this->setCurrent(m_blockDevDetailWidget);
@@ -213,7 +560,7 @@ index 00cc924..45a05fc 100644
      } else {
          qCDebug(app) << "Switching to CPU page by default";
          if (m_cpudetailWidget == nullptr) {
-@@ -189,17 +202,25 @@ void DetailViewStackedWidget::onShowPerformMenu(QPoint pos)
+@@ -189,17 +213,25 @@ void DetailViewStackedWidget::onShowPerformMenu(QPoint pos)
          netifAct->setObjectName("NetifAct");
          blockDevAct = m_menu->addAction(DApplication::translate("Process.Graph.View", "Disks"));
          blockDevAct->setObjectName("BlockDevAct");
@@ -239,7 +586,7 @@ index 00cc924..45a05fc 100644
      }
  
  
-@@ -216,6 +237,8 @@ void DetailViewStackedWidget::onShowPerformMenu(QPoint pos)
+@@ -216,6 +248,8 @@ void DetailViewStackedWidget::onShowPerformMenu(QPoint pos)
      } else if (this->currentWidget() == m_blockDevDetailWidget) {
          qCDebug(app) << "Current widget is Disk, checking Disk action";
          blockDevAct->setChecked(true);
@@ -248,7 +595,7 @@ index 00cc924..45a05fc 100644
      }
  
      QAction *resAct = m_menu->exec(pos);
-@@ -251,6 +274,13 @@ void DetailViewStackedWidget::onShowPerformMenu(QPoint pos)
+@@ -251,6 +285,13 @@ void DetailViewStackedWidget::onShowPerformMenu(QPoint pos)
              this->insertWidget(4, m_blockDevDetailWidget);
          }
          this->setCurrent(m_blockDevDetailWidget);
@@ -262,7 +609,7 @@ index 00cc924..45a05fc 100644
      }
  }
  
-@@ -261,4 +291,5 @@ void DetailViewStackedWidget::deleteDetailPage()
+@@ -261,4 +302,5 @@ void DetailViewStackedWidget::deleteDetailPage()
      DELETE_PAGE(m_memDetailWidget);
      DELETE_PAGE(m_netifDetailWidget);
      DELETE_PAGE(m_blockDevDetailWidget);
@@ -286,6 +633,120 @@ index d5e910d..c57d094 100644
  
      DMenu *m_menu = nullptr;
  };
+diff --git a/deepin-system-monitor-main/gui/monitor_compact_view.cpp b/deepin-system-monitor-main/gui/monitor_compact_view.cpp
+index 660b331..b59e260 100644
+--- a/deepin-system-monitor-main/gui/monitor_compact_view.cpp
++++ b/deepin-system-monitor-main/gui/monitor_compact_view.cpp
+@@ -6,19 +6,25 @@
+ #include "monitor_compact_view.h"
+ 
+ #include "compact_cpu_monitor.h"
++#include "compact_gpu_monitor.h"
+ #include "compact_disk_monitor.h"
+ #include "compact_memory_monitor.h"
+ #include "compact_network_monitor.h"
+ #include "detailwidgetmanager.h"
++#include "common/common.h"
+ #include "ddlog.h"
+ 
+ #include <DPalette>
+ #include <DStyle>
+ 
++#include <QHBoxLayout>
+ #include <QVBoxLayout>
+ 
+ using namespace DDLog;
+ 
++// between the cpu and the gpu monitor
++static const int kCpuGpuSpacing = 8;
++
+ // constructor
+ MonitorCompactView::MonitorCompactView(QWidget *parent)
+     : DFrame(parent)
+@@ -33,6 +39,8 @@ MonitorCompactView::MonitorCompactView(QWidget *parent)
+ 
+     // cpu monitor view instance
+     m_cpuMonitor = new CompactCpuMonitor(this);
++    // gpu monitor view instance, shown beside the cpu's when the GPU reports its usage
++    m_gpuMonitor = new CompactGpuMonitor(this);
+     // memory monitor view instance
+     m_memoryMonitor = new CompactMemoryMonitor(this);
+     // network monitor view instance
+@@ -49,7 +57,15 @@ MonitorCompactView::MonitorCompactView(QWidget *parent)
+ #endif
+     layout->setSpacing(10);
+     layout->addStretch(1);
+-    layout->addWidget(m_cpuMonitor, 0, Qt::AlignHCenter);
++    // the cpu and the gpu share one row of the width of the other monitors
++    QHBoxLayout *cpuRow = new QHBoxLayout();
++    cpuRow->setContentsMargins(0, 0, 0, 0);
++    cpuRow->setSpacing(kCpuGpuSpacing);
++    cpuRow->addStretch(1);
++    cpuRow->addWidget(m_cpuMonitor, 0, Qt::AlignTop);
++    cpuRow->addWidget(m_gpuMonitor, 0, Qt::AlignTop);
++    cpuRow->addStretch(1);
++    layout->addLayout(cpuRow);
+     layout->addStretch(2);
+     layout->addWidget(m_memoryMonitor, 0, Qt::AlignHCenter);
+     layout->addStretch(2);
+@@ -62,6 +78,9 @@ MonitorCompactView::MonitorCompactView(QWidget *parent)
+     setLayout(layout);
+ 
+     connect(m_cpuMonitor, &CompactCpuMonitor::signalDetailInfoClicked, this, &MonitorCompactView::signalDetailInfoClicked);
++    connect(m_gpuMonitor, &CompactGpuMonitor::availableChanged, this, &MonitorCompactView::setGpuMonitorVisible);
++    connect(m_gpuMonitor, &CompactGpuMonitor::clicked, &DetailWidgetManager::getInstance(), &DetailWidgetManager::jumpDetailWidget);
++    setGpuMonitorVisible(m_gpuMonitor->isAvailable());
+     // 连接dbus发来的信号
+     connect(&DetailWidgetManager::getInstance(), &DetailWidgetManager::sigJumpToDetailWidget, this, [=](QString msgCode) {
+         qCDebug(app) << "Received signal from DBus to show detail info:" << msgCode;
+@@ -75,6 +94,16 @@ MonitorCompactView::MonitorCompactView(QWidget *parent)
+     connect(m_diskMonitor, &CompactDiskMonitor::clicked, &DetailWidgetManager::getInstance(), &DetailWidgetManager::jumpDetailWidget);
+ }
+ 
++void MonitorCompactView::setGpuMonitorVisible(bool visible)
++{
++    // both in the width the cpu monitor has alone
++    const int width = common::getStatusBarMaxWidth();
++    const int half = (width - kCpuGpuSpacing) / 2;
++    m_cpuMonitor->setFixedWidth(visible ? half : width);
++    m_gpuMonitor->setFixedWidth(visible ? width - kCpuGpuSpacing - half : width);
++    m_gpuMonitor->setVisible(visible);
++}
++
+ void MonitorCompactView::setDetailButtonVisible(bool visible)
+ {
+     qCDebug(app) << "Setting detail button visibility to:" << visible;
+diff --git a/deepin-system-monitor-main/gui/monitor_compact_view.h b/deepin-system-monitor-main/gui/monitor_compact_view.h
+index f77676f..bfec9b0 100644
+--- a/deepin-system-monitor-main/gui/monitor_compact_view.h
++++ b/deepin-system-monitor-main/gui/monitor_compact_view.h
+@@ -11,6 +11,7 @@
+ DWIDGET_USE_NAMESPACE
+ 
+ class CompactCpuMonitor;
++class CompactGpuMonitor;
+ class CompactMemoryMonitor;
+ class CompactNetworkMonitor;
+ class CompactDiskMonitor;
+@@ -44,9 +45,18 @@ signals:
+ 
+     void signalDetailInfoByDbus(QString);
+ 
++private slots:
++    /**
++     * @brief Show the gpu monitor beside the cpu monitor, or the cpu monitor alone
++     * @param visible Whether the GPU reports its usage
++     */
++    void setGpuMonitorVisible(bool visible);
++
+ private:
+     // Compact cpu view instance
+     CompactCpuMonitor *m_cpuMonitor {};
++    // Compact gpu view instance
++    CompactGpuMonitor *m_gpuMonitor {};
+     // Compact memory view instance
+     CompactMemoryMonitor *m_memoryMonitor {};
+     // Compact network view instance
 diff --git a/deepin-system-monitor-main/gui/sensor_detail_view_widget.cpp b/deepin-system-monitor-main/gui/sensor_detail_view_widget.cpp
 new file mode 100644
 index 0000000..eca3694
@@ -680,10 +1141,10 @@ index 0000000..678345d
 +#endif // SENSOR_DETAIL_VIEW_WIDGET_H
 diff --git a/deepin-system-monitor-main/system/hwmon_sensors.cpp b/deepin-system-monitor-main/system/hwmon_sensors.cpp
 new file mode 100644
-index 0000000..d53583e
+index 0000000..fd2f5f0
 --- /dev/null
 +++ b/deepin-system-monitor-main/system/hwmon_sensors.cpp
-@@ -0,0 +1,661 @@
+@@ -0,0 +1,678 @@
 +// SPDX-FileCopyrightText: 2026 aurora-silicon-dde contributors
 +//
 +// SPDX-License-Identifier: GPL-3.0-or-later
@@ -851,7 +1312,6 @@ index 0000000..d53583e
 +void HwmonSensors::scan()
 +{
 +    m_sensors.clear();
-+    m_gpus.clear();
 +    scanChips();
 +    buildDisplayNames();
 +    scanGpus();
@@ -992,6 +1452,8 @@ index 0000000..d53583e
 +
 +void HwmonSensors::scanGpus()
 +{
++    m_gpus.clear();
++
 +    // The AGX GPU of Apple silicon is a platform device with a DRM card.
 +    // It is driven by "asahi", or by "aurora"/"drm_aurora" on Aurora kernels.
 +    const QDir drmDir(m_sysRoot + QStringLiteral("/class/drm"));
@@ -1063,12 +1525,18 @@ index 0000000..d53583e
 +    return sampled;
 +}
 +
-+void HwmonSensors::refresh()
++// one clock for every instance
++static qint64 monotonicNs()
 +{
 +    static QElapsedTimer clock;
 +    if (!clock.isValid())
 +        clock.start();
-+    refresh(clock.nsecsElapsed());
++    return clock.nsecsElapsed();
++}
++
++void HwmonSensors::refresh()
++{
++    refresh(monotonicNs());
 +}
 +
 +void HwmonSensors::refresh(qint64 nowNs)
@@ -1084,6 +1552,16 @@ index 0000000..d53583e
 +        sensor.valid = ok;
 +    }
 +
++    refreshGpus(nowNs);
++}
++
++void HwmonSensors::refreshGpus()
++{
++    refreshGpus(monotonicNs());
++}
++
++void HwmonSensors::refreshGpus(qint64 nowNs)
++{
 +    for (AgxGpu &gpu : m_gpus) {
 +        gpu.hasUsage = false;
 +        gpu.hasFrequency = false;
@@ -1347,10 +1825,10 @@ index 0000000..d53583e
 +} // namespace core
 diff --git a/deepin-system-monitor-main/system/hwmon_sensors.h b/deepin-system-monitor-main/system/hwmon_sensors.h
 new file mode 100644
-index 0000000..64c79db
+index 0000000..30e49e2
 --- /dev/null
 +++ b/deepin-system-monitor-main/system/hwmon_sensors.h
-@@ -0,0 +1,146 @@
+@@ -0,0 +1,150 @@
 +// SPDX-FileCopyrightText: 2026 aurora-silicon-dde contributors
 +//
 +// SPDX-License-Identifier: GPL-3.0-or-later
@@ -1458,9 +1936,14 @@ index 0000000..64c79db
 +    explicit HwmonSensors(const QString &sysRoot = QStringLiteral("/sys"));
 +
 +    void scan();
++    // the GPUs alone, for a reader that does not show the hwmon chips
++    void scanGpus();
 +    void refresh();
 +    // nowNs: monotonic time of the reading, in nanoseconds
 +    void refresh(qint64 nowNs);
++    // the part of refresh() that reads the GPUs, without a reading of the chips
++    void refreshGpus();
++    void refreshGpus(qint64 nowNs);
 +    // One more reading of the GPUs whose figures are of a moment only, for the
 +    // average of the next refresh. False when there is no such GPU.
 +    bool sampleGpus();
@@ -1484,7 +1967,6 @@ index 0000000..64c79db
 +
 +private:
 +    void scanChips();
-+    void scanGpus();
 +    void buildDisplayNames();
 +
 +private:
@@ -1498,10 +1980,26 @@ index 0000000..64c79db
 +
 +#endif // HWMON_SENSORS_H
 diff --git a/tests/CMakeLists.txt b/tests/CMakeLists.txt
-index 7eb8673..e5a0250 100644
+index 7eb8673..0f726f3 100644
 --- a/tests/CMakeLists.txt
 +++ b/tests/CMakeLists.txt
-@@ -257,6 +257,7 @@ set(HPP_GUI
+@@ -94,6 +94,7 @@ set(HPP_GLOBAL
+     ${CMAKE_HOME_DIRECTORY}/${PROJECT_NAME}-main/memory_monitor.h
+     ${CMAKE_HOME_DIRECTORY}/${PROJECT_NAME}-main/network_monitor.h
+     ${CMAKE_HOME_DIRECTORY}/${PROJECT_NAME}-main/compact_cpu_monitor.h
++    ${CMAKE_HOME_DIRECTORY}/${PROJECT_NAME}-main/compact_gpu_monitor.h
+     ${CMAKE_HOME_DIRECTORY}/${PROJECT_NAME}-main/compact_memory_monitor.h
+     ${CMAKE_HOME_DIRECTORY}/${PROJECT_NAME}-main/compact_network_monitor.h
+     ${CMAKE_HOME_DIRECTORY}/${PROJECT_NAME}-main/compact_disk_monitor.h
+@@ -110,6 +111,7 @@ set(CPP_GLOBAL
+     ${CMAKE_HOME_DIRECTORY}/${PROJECT_NAME}-main/memory_monitor.cpp
+     ${CMAKE_HOME_DIRECTORY}/${PROJECT_NAME}-main/network_monitor.cpp
+     ${CMAKE_HOME_DIRECTORY}/${PROJECT_NAME}-main/compact_cpu_monitor.cpp
++    ${CMAKE_HOME_DIRECTORY}/${PROJECT_NAME}-main/compact_gpu_monitor.cpp
+     ${CMAKE_HOME_DIRECTORY}/${PROJECT_NAME}-main/compact_memory_monitor.cpp
+     ${CMAKE_HOME_DIRECTORY}/${PROJECT_NAME}-main/compact_network_monitor.cpp
+     ${CMAKE_HOME_DIRECTORY}/${PROJECT_NAME}-main/compact_disk_monitor.cpp
+@@ -257,6 +259,7 @@ set(HPP_GUI
      ${CMAKE_HOME_DIRECTORY}/${PROJECT_NAME}-main/gui/accounts_widget.h
      ${CMAKE_HOME_DIRECTORY}/${PROJECT_NAME}-main/gui/onlineicon.h
      ${CMAKE_HOME_DIRECTORY}/${PROJECT_NAME}-main/gui/user_list_view.h
@@ -1509,7 +2007,7 @@ index 7eb8673..e5a0250 100644
  )
  set(CPP_GUI
      ${CMAKE_HOME_DIRECTORY}/${PROJECT_NAME}-main/gui/base/base_detail_item_delegate.cpp
-@@ -302,6 +303,7 @@ set(CPP_GUI
+@@ -302,6 +305,7 @@ set(CPP_GUI
      ${CMAKE_HOME_DIRECTORY}/${PROJECT_NAME}-main/gui/accounts_widget.cpp
      ${CMAKE_HOME_DIRECTORY}/${PROJECT_NAME}-main/gui/onlineicon.cpp
      ${CMAKE_HOME_DIRECTORY}/${PROJECT_NAME}-main/gui/user_list_view.cpp
@@ -1517,7 +2015,7 @@ index 7eb8673..e5a0250 100644
      ${CMAKE_HOME_DIRECTORY}/${PROJECT_NAME}-main/gui/dialog/settingsdialog.cpp
  )
  
-@@ -396,6 +398,7 @@ set(HPP_SYSTEM
+@@ -396,6 +400,7 @@ set(HPP_SYSTEM
      ${CMAKE_HOME_DIRECTORY}/${PROJECT_NAME}-main/system/wireless.h
      ${CMAKE_HOME_DIRECTORY}/${PROJECT_NAME}-main/system/diskio_info.h
      ${CMAKE_HOME_DIRECTORY}/${PROJECT_NAME}-main/system/net_info.h
@@ -1525,7 +2023,7 @@ index 7eb8673..e5a0250 100644
  )
  
  set(CPP_SYSTEM
-@@ -425,6 +428,7 @@ set(CPP_SYSTEM
+@@ -425,6 +430,7 @@ set(CPP_SYSTEM
      ${CMAKE_HOME_DIRECTORY}/${PROJECT_NAME}-main/system/wireless.cpp
      ${CMAKE_HOME_DIRECTORY}/${PROJECT_NAME}-main/system/diskio_info.cpp
      ${CMAKE_HOME_DIRECTORY}/${PROJECT_NAME}-main/system/net_info.cpp
@@ -1533,7 +2031,7 @@ index 7eb8673..e5a0250 100644
  )
  
  set(HPP_WM
-@@ -688,6 +692,9 @@ list(APPEND UT_CPP
+@@ -688,6 +694,9 @@ list(APPEND UT_CPP
  # 该 TU 针对 Qt6 编写（stub.h 打桩 QFile/QTextStream/SysInfo），随本次安全修复一并编入。
  list(APPEND UT_CPP
      ${CMAKE_CURRENT_LIST_DIR}/deepin-system-monitor-main/system/ut_block_device.cpp)
@@ -1545,10 +2043,10 @@ index 7eb8673..e5a0250 100644
  # --- APPENDED (remove-dmidecode refactor task, no existing lines changed) ----
 diff --git a/tests/deepin-system-monitor-main/system/ut_hwmon_sensors.cpp b/tests/deepin-system-monitor-main/system/ut_hwmon_sensors.cpp
 new file mode 100644
-index 0000000..6235cfa
+index 0000000..4996339
 --- /dev/null
 +++ b/tests/deepin-system-monitor-main/system/ut_hwmon_sensors.cpp
-@@ -0,0 +1,922 @@
+@@ -0,0 +1,951 @@
 +// SPDX-FileCopyrightText: 2026 aurora-silicon-dde contributors
 +//
 +// SPDX-License-Identifier: GPL-3.0-or-later
@@ -2433,6 +2931,35 @@ index 0000000..6235cfa
 +    // a GPU with a busy time counter is not sampled
 +    write("class/drm/card0/device/agx_stats", kAgxStatsQualified);
 +    sensors.refresh(9000000000LL);
++    EXPECT_FALSE(sensors.sampleGpus());
++}
++
++TEST_F(UT_HwmonSensors, gpusWithoutTheChips)
++{
++    // what the usage graph reads: the GPU, and no hwmon channel
++    writeChip(0, "macsmc_hwmon");
++    writeChannel(0, "temp1", "41000", "GPU Tg04");
++    write("class/drm/card0/device/uevent", "DRIVER=aurora\nOF_COMPATIBLE_0=apple,agx-t6001\n");
++    write("class/drm/card0/device/agx_stats",
++          "utilisation_status valid\nutil_device_percent 40\nbusy_ns unsupported\n");
++
++    HwmonSensors sensors(root());
++    sensors.scanGpus();
++    EXPECT_TRUE(sensors.sensors().isEmpty());
++    ASSERT_EQ(sensors.gpus().size(), 1);
++    // a second scan does not list the GPU twice
++    sensors.scanGpus();
++    ASSERT_EQ(sensors.gpus().size(), 1);
++
++    sensors.refreshGpus(1000000000LL);
++    ASSERT_TRUE(sensors.gpus().first().hasUsage);
++    EXPECT_DOUBLE_EQ(sensors.gpus().first().usage, 40.0);
++    EXPECT_TRUE(sensors.sampleGpus());
++
++    // a kernel without the file: no figure, nothing to sample
++    ASSERT_TRUE(QFile::remove(root() + "/class/drm/card0/device/agx_stats"));
++    sensors.refreshGpus(3000000000LL);
++    EXPECT_FALSE(sensors.gpus().first().hasUsage);
 +    EXPECT_FALSE(sensors.sampleGpus());
 +}
 +
