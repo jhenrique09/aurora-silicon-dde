@@ -10,7 +10,7 @@ Packaged as `dde-control-center 6.3.2-2.aurora11`. Display page: the Main Screen
 
 The fingerprint page talks to [`dde-fprintd-bridge`](../dde-fprintd-bridge/README.md); without it the page stays hidden.
 
-`aurora-0001` and `aurora-0002` are proposed upstream as [linuxdeepin/dde-control-center#3802](https://github.com/linuxdeepin/dde-control-center/pull/3802), `aurora-0003` as [#3803](https://github.com/linuxdeepin/dde-control-center/pull/3803).
+`aurora-0001` and `aurora-0002` are proposed upstream as [linuxdeepin/dde-control-center#3802](https://github.com/linuxdeepin/dde-control-center/pull/3802), `aurora-0003` as [#3803](https://github.com/linuxdeepin/dde-control-center/pull/3803) and `aurora-0013` as [#3805](https://github.com/linuxdeepin/dde-control-center/pull/3805).
 
 ### Patch100: [`aurora-0001-display-set-primary-screen-from-model.patch`](aurora-0001-display-set-primary-screen-from-model.patch)
 
