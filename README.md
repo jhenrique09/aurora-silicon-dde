@@ -53,7 +53,7 @@ On the test machine, in the Treeland session:
 | Ambient white point | Works with `aurora-dde-whitepoint`. Off by default: `aurora-dde-whitepoint enable` turns it on. There is no switch in the Control Center |
 | Speakers and internal microphone | Work, listed and selectable in the Control Center |
 | Notch | Hidden by default; `aurora-control notch on` and `off` take effect in the running session |
-| Touch ID | Enrollment in the Control Center, `sudo`, polkit dialogs and the lock screen. The login screen asks for the password only, on purpose: a session that a fingerprint started could not unlock the keyring. Since `ddm` `.aurora4` and `treeland` `.aurora11` the lock screen has the limits of macOS. Unlocking with a finger works with them on the test machine; the limits themselves were checked in a container |
+| Touch ID | Enrollment in the Control Center, `sudo`, polkit dialogs and the lock screen. The login screen asks for the password only, on purpose: a session that a fingerprint started could not unlock the keyring. Since `ddm` `.aurora4` and `treeland` `.aurora11` the lock screen has the limits of macOS. Unlocking with a finger works with them on the test machine, also after 34 minutes locked with the screen off; the limits themselves were checked in a container |
 | Displays | Main screen selector, Identify and readable monitor names in the Control Center |
 | About page | The Control Center shows the name, edition, logo and site of Aurora, from `os-release`, and "Treeland (Wayland)" as the display server |
 | Themes | Six more themes of Deepin come with `aurora-dde-platform`. The "More Wallpapers" button, which opens the app store of Deepin, is hidden where there is no such store |
