@@ -53,7 +53,7 @@ On the test machine, in the Treeland session:
 | Ambient white point | Works with `aurora-dde-whitepoint`. Off by default: `aurora-dde-whitepoint enable` turns it on. There is no switch in the Control Center |
 | Speakers and internal microphone | Work, listed and selectable in the Control Center |
 | Notch | Hidden by default; `aurora-control notch on` and `off` take effect in the running session |
-| Touch ID | Enrollment in the Control Center, `sudo`, polkit dialogs and the lock screen. The login screen asks for the password only, on purpose: a session that a fingerprint started could not unlock the keyring |
+| Touch ID | Enrollment in the Control Center, `sudo`, polkit dialogs and the lock screen. The login screen asks for the password only, on purpose: a session that a fingerprint started could not unlock the keyring. Since `ddm` `.aurora4` and `treeland` `.aurora11` the lock screen has the limits of macOS; those were tested in a container only, see below |
 | Displays | Main screen selector, Identify and readable monitor names in the Control Center |
 | About page | The Control Center shows the name, edition, logo and site of Aurora, from `os-release`, and "Treeland (Wayland)" as the display server |
 | Themes | Six more themes of Deepin come with `aurora-dde-platform`. The "More Wallpapers" button, which opens the app store of Deepin, is hidden where there is no such store |
@@ -76,6 +76,11 @@ What does not, yet:
   [aurora-silicon/linux#8620](https://github.com/aurora-silicon/linux/issues/8620); the kernel
   changes for it are [#8622](https://github.com/aurora-silicon/linux/pull/8622), which is merged, and
   [#8638](https://github.com/aurora-silicon/linux/pull/8638) and [#8639](https://github.com/aurora-silicon/linux/pull/8639), which are open.
+- **The new limits of the fingerprint on the lock screen were not tested with
+  the reader.** `ddm` `.aurora4` and `treeland` `.aurora14` run on the test
+  machine, but their rules (five fingers that do not match, 48 hours without
+  an unlock) were only checked in a container, with a simulated reader. The
+  password does not depend on them.
 - **The Force Touch settings were not exercised.** The test Mac has a
   trackpad they do not apply to, so only the hidden page was checked.
 
@@ -131,9 +136,9 @@ The patches are described in the README of each package.
 
 | Package | Release | What it fixes | Sent upstream |
 |---|---|---|---|
-| [treeland](packages/treeland/README.md) | `0.12.6-4.20261226gitd8e57fe.aurora10` | Brightness of the internal panel (backlight, no gamma LUT), perceptual brightness curve, square corners on popups shown again, Info key, lines around the cursor on a second output, night light through the CRTC color matrix, fingerprint on the lock screen, notch switch in a running session, ambient white point | Part of the brightness fix: [linuxdeepin/treeland#1919](https://github.com/linuxdeepin/treeland/pull/1919). Mode lists: [#1920](https://github.com/linuxdeepin/treeland/pull/1920) |
+| [treeland](packages/treeland/README.md) | `0.12.6-4.20261226gitd8e57fe.aurora14` | Brightness of the internal panel (backlight, no gamma LUT), perceptual brightness curve, square corners on popups shown again, Info key, lines around the cursor on a second output, the dock that vanished with a high window opacity, selections lost in Zed with fcitx5, menus that opened on the screen next to a maximized window, night light through the CRTC color matrix, fingerprint on the lock screen, notch switch in a running session, ambient white point | Part of the brightness fix: [linuxdeepin/treeland#1919](https://github.com/linuxdeepin/treeland/pull/1919). Mode lists: [#1920](https://github.com/linuxdeepin/treeland/pull/1920) |
 | [dde-wlroots](packages/dde-wlroots/README.md) | `0.20.2-16.20261225git48a2276.aurora3` | CRTC color matrix, Vulkan renderer when the display device has no render node, mode lists that change at run time | Mode lists: [Fedora-Remix-DDE/dde-wlroots-enhanced#1](https://github.com/Fedora-Remix-DDE/dde-wlroots-enhanced/pull/1), [linuxdeepin/dde-wlroots#14](https://github.com/linuxdeepin/dde-wlroots/pull/14). Vulkan renderer: [linuxdeepin/dde-wlroots#15](https://github.com/linuxdeepin/dde-wlroots/pull/15). Three patches are backports of wlroots commits |
-| [ddm](packages/ddm/README.md) | `0.5.0-20.aurora3` | Fingerprint or password on the Treeland lock screen | Not yet |
+| [ddm](packages/ddm/README.md) | `0.5.0-20.aurora4` | Fingerprint or password on the Treeland lock screen, with the limits of macOS | Not yet |
 | [dde-control-center](packages/dde-control-center/README.md) | `6.3.2-2.aurora11` | Main Screen selector, Identify labels, readable monitor names, fingerprint enrollment on Treeland, the name, logo and site of the remix and "Treeland (Wayland)" on the About page, no "More Wallpapers" button without the app store it opens | [linuxdeepin/dde-control-center#3802](https://github.com/linuxdeepin/dde-control-center/pull/3802), [#3803](https://github.com/linuxdeepin/dde-control-center/pull/3803), [#3805](https://github.com/linuxdeepin/dde-control-center/pull/3805) |
 | [dde-daemon](packages/dde-daemon/README.md) | `6.3.2-1.aurora5` | Speakers and internal microphone behind a PipeWire filter chain | First patch: [linuxdeepin/dde-daemon#1368](https://github.com/linuxdeepin/dde-daemon/pull/1368) |
 | [dde-polkit-agent](packages/dde-polkit-agent/README.md) | `6.0.25-3.aurora1` | Fingerprint reader messages in the authentication dialog | Not yet |

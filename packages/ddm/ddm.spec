@@ -1,6 +1,6 @@
 Name:           ddm
 Version:        0.5.0
-Release:        20%{?dist}.aurora3
+Release:        20%{?dist}.aurora4
 Summary:        Deepin Display Manager
 License:        GPL-2.0-or-later
 URL:            https://github.com/linuxdeepin/ddm
@@ -51,7 +51,7 @@ with the Treeland compositor.
 Summary:        Development files for %{name}
 Requires:       %{name}%{?_isa} = %{version}-%{release}
 # Messages.h carries the fingerprint messages Treeland is built against.
-Provides:       ddm-devel(fingerprint-unlock) = 1
+Provides:       ddm-devel(fingerprint-unlock) = 2
 
 %description    devel
 This package contains development files for %{name}.
@@ -105,6 +105,17 @@ install -Dm644 %{SOURCE100} %{buildroot}%{_sysconfdir}/pam.d/ddm-fingerprint
 %{_libdir}/cmake/DDM/
 
 %changelog
+* Sun Dec 27 2026 aurora-silicon-dde <noreply@invalid> - 0.5.0-20.aurora4
+- Fingerprint unlock: use the limits of macOS and of Aurora's Touch ID driver.
+  Five fingers that did not match, 48 hours without an unlock, or 156 hours
+  without the password and 4 without a fingerprint leave only the password.
+  Before, it was three conversations with a rejected touch, and a touch that
+  could not be read counted as one.
+- Tell the greeter that the reader is locked or wants the password apart from
+  a reader that is busy, which it may try again.
+- The limit of conversations a minute is only a bound for a greeter that asks
+  in a loop: 30 instead of 6.
+
 * Sat Dec 26 2026 aurora-silicon-dde <noreply@invalid> - 0.5.0-20.aurora3
 - Fingerprint unlock: a password or a finger that is accepted starts the
   limit of six conversations a minute again.  Locking and unlocking a few
