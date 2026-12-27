@@ -144,6 +144,24 @@ page stays hidden: `rpm -q dde-fprintd-bridge`.
 | Show or hide the notch area | `aurora-control notch on`, `aurora-control notch off`. Takes effect in the running session |
 | Ambient white point | Off by default. `aurora-dde-whitepoint enable` turns it on, `aurora-dde-whitepoint disable` off, and `aurora-dde-whitepoint status` shows what it is doing |
 
+## Themes
+
+The DDE group installs one theme, `nirvana`. Deepin has the others in its app
+store, which Fedora does not have, so `aurora-dde-platform` recommends the
+packages of the Remix Copr instead. An install brings `bloom`, `hazy-color`,
+`macaron`, `organic-glass`, `origin` and `square`, about 270 MB to download,
+and they are under Personalization > Theme in the Control Center.
+
+- **To leave them out**, install with
+  `sudo dnf install --setopt=install_weak_deps=False aurora-dde-platform`.
+- **To remove one later:** `sudo dnf remove deepin-desktop-theme-bloom`.
+- `flow` is recommended too, but dnf skips it as of 27 December 2026: its
+  build needs a `deepin-desktop-theme-common` that the Remix Copr does not
+  have.
+
+The wallpapers of these themes come with the group, in `deepin-wallpapers`.
+Your own pictures go in Personalization > Wallpaper > My pictures.
+
 ## Optional packages
 
 | Package | Install it when |

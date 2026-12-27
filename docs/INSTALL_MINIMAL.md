@@ -106,7 +106,8 @@ sudo dnf install aurora-dde-platform aurora-dde-whitepoint
 - **If dnf lists removals, replacements or downgrades, answer no** and look at
   them first.
 - `aurora-dde-platform` hides the notch for ddm and sets the keyboard
-  shortcuts and the power button for this hardware. `aurora-dde-whitepoint`
+  shortcuts and the power button for this hardware. It also brings
+  [more themes](GETTING_STARTED.md#themes). `aurora-dde-whitepoint`
   makes the white point follow the ambient light once it is turned on
   (`aurora-dde-whitepoint enable`; it is off by default). `dde-fprintd-bridge`,
   which the fingerprint page of the Control Center needs, comes with the

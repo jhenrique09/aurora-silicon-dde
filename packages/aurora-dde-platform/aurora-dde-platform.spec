@@ -7,7 +7,7 @@
 
 Name:           aurora-dde-platform
 Version:        0.1.0
-Release:        1%{?dist}
+Release:        2%{?dist}
 Summary:        Apple Silicon integration for the Deepin desktop on Aurora
 
 License:        MIT
@@ -41,6 +41,18 @@ Requires:       ddm
 Requires:       dde-services
 # The DConfig daemon that applies overrides; owns the overrides directory.
 Requires:       dde-app-services
+# The global themes of deepin. The DDE group installs only nirvana, and deepin
+# gets the others from its app store, which Fedora does not have. Weak
+# dependencies: each can be removed, and one that the Remix Copr cannot
+# install at the moment is skipped. deepin-desktop-theme-vintage is left out
+# because its wallpapers are not in deepin-wallpapers.
+Recommends:     deepin-desktop-theme-bloom
+Recommends:     deepin-desktop-theme-flow
+Recommends:     deepin-desktop-theme-hazy-color
+Recommends:     deepin-desktop-theme-macaron
+Recommends:     deepin-desktop-theme-organic-glass
+Recommends:     deepin-desktop-theme-origin
+Recommends:     deepin-desktop-theme-square
 
 %description
 Glue between Aurora Fedora Remix (Apple Silicon) and the Deepin Desktop
@@ -58,6 +70,9 @@ It contains no programs, only configuration:
   the multitasking view.
 * Power defaults: a short press of the power button (the Touch ID sensor)
   suspends instead of opening the shutdown screen.
+
+It also recommends the global themes of deepin, so that the Personalization
+page of the Control Center has more than one to choose from.
 
 All shortcut and power settings are defaults. Anything a user has changed in
 the Control Center keeps its value.
@@ -151,6 +166,9 @@ fi
 %{_libexecdir}/aurora-dde/render-node-env
 
 %changelog
+* Sun Dec 27 2026 aurora-silicon-dde maintainers - 0.1.0-2
+- Recommend the global themes of deepin, which has them in its app store
+
 * Fri Dec 25 2026 aurora-silicon-dde maintainers - 0.1.0-1
 - Initial package: notch and boot splash drop-ins for DDM, default shortcuts
   (screenshot, Mission Control), power button suspends

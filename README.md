@@ -56,6 +56,7 @@ On the test machine, in the Treeland session:
 | Touch ID | Enrollment in the Control Center, `sudo`, polkit dialogs and the lock screen. The login screen asks for the password only, on purpose: a session that a fingerprint started could not unlock the keyring |
 | Displays | Main screen selector, Identify and readable monitor names in the Control Center |
 | About page | The Control Center shows the name, edition, logo and site of Aurora, from `os-release`, and "Treeland (Wayland)" as the display server |
+| Themes | Six more themes of Deepin come with `aurora-dde-platform`. |
 | Screen recorder | Works, encoded in software. Recordings are smooth since `.aurora3` |
 | System monitor | Sensors page (temperatures, fan speeds, power) and CPU temperature. GPU usage is missing: the kernel driver does not report it for this GPU firmware ([aurora-silicon/linux#8620](https://github.com/aurora-silicon/linux/issues/8620)) |
 | Keyboard | Mission Control key opens the multitasking view; screenshot keys |
@@ -91,6 +92,10 @@ sudo dnf install dde-desktop-comps
 sudo dnf group install dde-desktop
 sudo dnf install aurora-dde-platform aurora-dde-whitepoint
 ```
+
+`aurora-dde-platform` also brings the themes of Deepin that the group leaves
+out, about 270 MB to download. They are weak dependencies: remove the ones
+you do not want.
 
 That is the middle of the install, not all of it. Pick the guide for where
 you start from; each one has the steps before and after, what to check, and
@@ -166,7 +171,7 @@ Copr needs a URL to download.
 |---|---|---|
 | [dde-fprintd-bridge](packages/dde-fprintd-bridge/README.md) | `0.4.0-1` | The fingerprint service the accounts page of `dde-control-center` talks to, on top of fprintd. Without it the fingerprint page stays hidden |
 | [aurora-dde-whitepoint](packages/aurora-dde-whitepoint/README.md) | `0.2.0-1` | Follows the ambient light sensor and sets the white point of the screens through the protocol added to `treeland`. Off until `aurora-dde-whitepoint enable` |
-| [aurora-dde-platform](packages/aurora-dde-platform/README.md) | `0.1.0-1` | Apple Silicon configuration for DDE on Aurora: notch and boot splash for ddm, default shortcuts, power button. Has the `vulkan` subpackage |
+| [aurora-dde-platform](packages/aurora-dde-platform/README.md) | `0.1.0-2` | Apple Silicon configuration for DDE on Aurora: notch and boot splash for ddm, default shortcuts, power button. Recommends the themes of Deepin. Has the `vulkan` subpackage |
 | [aurora-dde-trackpad](packages/aurora-dde-trackpad/README.md) | `0.1.0-1` | Click settings of the Force Touch trackpad, with Aurora's helper |
 | [aurora-dde-trackpad-dcc](packages/aurora-dde-trackpad-dcc/README.md) | `0.1.0-1` | The same settings in the Touchpad page of `dde-control-center` |
 

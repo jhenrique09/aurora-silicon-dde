@@ -3,7 +3,8 @@
 Glue between Aurora Fedora Remix (Apple Silicon) and the Deepin Desktop
 Environment on the Treeland compositor. Aurora ships this kind of integration
 for KDE Plasma and GNOME only. The package is `noarch` and contains
-configuration, no programs.
+configuration, no programs. It also brings in the [themes](#themes-weak-dependencies)
+of deepin.
 
 Two binary packages come out of one spec:
 
@@ -87,6 +88,25 @@ system, brightness stays read-only for the compositor until a reboot. The
 spec has a `%triggerin -- treeland` that replays the event when a backlight is
 not group-owned by `video` yet. It does nothing in image builds or after a
 normal boot.
+
+### Themes (weak dependencies)
+
+The DDE group of the Remix installs one global theme, `nirvana`. Deepin offers
+the others in its app store, which Fedora does not have, but the Remix Copr
+has them as packages. `aurora-dde-platform` recommends these, and they show up
+under Personalization > Theme in the Control Center:
+
+`deepin-desktop-theme-bloom`, `-flow`, `-hazy-color`, `-macaron`,
+`-organic-glass`, `-origin`, `-square`
+
+* They are about 270 MB to download, nearly all of it icons. The wallpapers
+  are already installed, in `deepin-wallpapers`.
+* They are `Recommends`, not `Requires`: any of them can be removed with
+  `dnf remove`, and dnf skips one it cannot install. On 27 December 2026 that
+  is `flow`, whose build needs a `deepin-desktop-theme-common` that the Remix
+  Copr does not have.
+* `deepin-desktop-theme-vintage` is not in the list, because its wallpapers
+  are not in `deepin-wallpapers`.
 
 ### Vulkan (`aurora-dde-platform-vulkan`)
 
