@@ -7,7 +7,7 @@
 
 Name:           aurora-dde-platform
 Version:        0.1.0
-Release:        3%{?dist}
+Release:        4%{?dist}
 Summary:        Apple Silicon integration for the Deepin desktop on Aurora
 
 License:        MIT
@@ -55,8 +55,7 @@ Recommends:     deepin-desktop-theme-macaron
 Recommends:     deepin-desktop-theme-organic-glass
 Recommends:     deepin-desktop-theme-origin
 Recommends:     deepin-desktop-theme-square
-# Opens RPM files. The default for them, in dde-mimeapps.list, falls back to
-# Discover when it is not installed.
+# Opens RPM files; dde-mimeapps.list makes it the default for them.
 Recommends:     dde-rpm-installer
 
 %description
@@ -178,6 +177,9 @@ fi
 %{_libexecdir}/aurora-dde/render-node-env
 
 %changelog
+* Sun Dec 27 2026 aurora-silicon-dde maintainers - 0.1.0-4
+- Do not name Discover as the second choice for RPM files
+
 * Sun Dec 27 2026 aurora-silicon-dde maintainers - 0.1.0-3
 - Open RPM files with dde-rpm-installer, and recommend it
 

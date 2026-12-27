@@ -142,7 +142,7 @@ Some KDE software stays, on purpose:
 
 | Stays | Why |
 | --- | --- |
-| Discover (`plasma-discover` and its backends) | The DDE group of the Remix installs it as the software centre |
+| Discover (`plasma-discover` and its backends) | The DDE group of the Remix installs it as the software centre. [It can be removed too](GETTING_STARTED.md#removing-discover), if you do not want one |
 | The Breeze style and icon theme (`plasma-breeze`, `breeze-icon-theme`) | In the DDE group as well: Qt applications that are not DTK ones use them |
 | KDE Frameworks libraries (`kf6-*`, `kf5-*`) | Discover, Breeze and the Qt 5 integration of DDE link against them |
 | `fedora-release-kde-desktop` | It is the release package of the system, not a KDE program |

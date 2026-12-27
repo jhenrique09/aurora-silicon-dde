@@ -69,7 +69,7 @@ absolute level.
 
 | Source | Installed as | What it does |
 | --- | --- | --- |
-| `dde-mimeapps.list` | `/usr/share/applications/dde-mimeapps.list` | RPM files open in `dde-rpm-installer`, or in Discover when it is not installed. Without it the first one in alphabetical order opens them, which is the archive manager. |
+| `dde-mimeapps.list` | `/usr/share/applications/dde-mimeapps.list` | RPM files open in `dde-rpm-installer`. Without this file the first program in alphabetical order that takes them does, which is the archive manager. |
 
 Only read in a DDE session (`XDG_CURRENT_DESKTOP=DDE`). A choice of the user,
 in `~/.config/mimeapps.list`, wins.

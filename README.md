@@ -173,7 +173,7 @@ Copr needs a URL to download.
 | [dde-fprintd-bridge](packages/dde-fprintd-bridge/README.md) | `0.4.0-1` | The fingerprint service the accounts page of `dde-control-center` talks to, on top of fprintd. Without it the fingerprint page stays hidden |
 | [aurora-dde-whitepoint](packages/aurora-dde-whitepoint/README.md) | `0.2.0-1` | Follows the ambient light sensor and sets the white point of the screens through the protocol added to `treeland`. Off until `aurora-dde-whitepoint enable` |
 | [dde-rpm-installer](packages/dde-rpm-installer/README.md) | `0.1.1-1` | Opens `.rpm` files with a double click: shows what a package is and who signed it, then installs or removes it. A [fork](https://github.com/jhenrique09/dde-rpm-installer) of `deepin-deb-installer`. |
-| [aurora-dde-platform](packages/aurora-dde-platform/README.md) | `0.1.0-3` | Apple Silicon configuration for DDE on Aurora: notch and boot splash for ddm, default shortcuts, power button, the program that opens `.rpm` files. Recommends the themes of Deepin and `dde-rpm-installer`. Has the `vulkan` subpackage |
+| [aurora-dde-platform](packages/aurora-dde-platform/README.md) | `0.1.0-4` | Apple Silicon configuration for DDE on Aurora: notch and boot splash for ddm, default shortcuts, power button, the program that opens `.rpm` files. Recommends the themes of Deepin and `dde-rpm-installer`. Has the `vulkan` subpackage |
 | [aurora-dde-trackpad](packages/aurora-dde-trackpad/README.md) | `0.1.0-1` | Click settings of the Force Touch trackpad, with Aurora's helper |
 | [aurora-dde-trackpad-dcc](packages/aurora-dde-trackpad-dcc/README.md) | `0.1.0-1` | The same settings in the Touchpad page of `dde-control-center` |
 

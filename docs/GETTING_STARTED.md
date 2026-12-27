@@ -53,7 +53,7 @@ Each guide says, step by step, which of these it stands on.
 | Start from | An installed Aurora with KDE Plasma | The Aurora installer on macOS, profile Fedora minimal |
 | Your data and settings | Stay | A new install |
 | If DDE does not start | Plasma is still there until you remove it | A text console and SSH |
-| KDE on the disk afterwards | Discover, Breeze and the KDE libraries, which DDE uses | The same three, nothing else |
+| KDE on the disk afterwards | Discover, Breeze and the KDE libraries, which the DDE group installs. [Discover can go](#removing-discover) | The same three, nothing else |
 | Tried on a Mac | Up to the removal of KDE | No |
 
 The first is the safer one today. The second is the cleaner one, and the
@@ -161,6 +161,27 @@ and they are under Personalization > Theme in the Control Center.
 
 The wallpapers of these themes come with the group, in `deepin-wallpapers`.
 Your own pictures go in Personalization > Wallpaper > My pictures.
+
+## Removing Discover
+
+The DDE group installs Discover, the software centre of KDE. Nothing in DDE
+needs it, so it can be removed:
+
+```bash
+sudo dnf remove plasma-discover
+```
+
+On the test machine this took 22 packages: Discover, its backends, and
+libraries that nothing else used.
+
+- **What you lose** is the only graphical way to look for programs and to
+  install updates. That leaves `sudo dnf upgrade` and `flatpak update` in a
+  terminal.
+- `.rpm` files you downloaded still open, in `dde-rpm-installer`.
+- A normal upgrade does not bring it back. `sudo dnf group install
+  dde-desktop` can.
+- **To have it again:** `sudo dnf install plasma-discover
+  plasma-discover-flatpak plasma-discover-packagekit`.
 
 ## Optional packages
 

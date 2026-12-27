@@ -137,7 +137,9 @@ sudo dnf group install fonts multimedia printing
 ```
 
 Optional packages of this project are listed in
-[Getting started](GETTING_STARTED.md#optional-packages).
+[Getting started](GETTING_STARTED.md#optional-packages), which also says how
+to [remove Discover](GETTING_STARTED.md#removing-discover), the software
+centre, if you do not want one.
 
 Check that the changed packages came from this project. Each has `.aurora` in
 its release:
