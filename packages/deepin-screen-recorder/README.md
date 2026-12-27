@@ -10,7 +10,7 @@ Packaged as `deepin-screen-recorder 6.7.4-4.aurora3`. Screen recording in a Tree
 
 The first four patches are proposed to the Remix as [Fedora-Remix-DDE/Deepin-Desktop-Environment#3](https://github.com/Fedora-Remix-DDE/Deepin-Desktop-Environment/pull/3).
 
-`aurora-0005` is not part of that pull request. Recordings were choppy on Apple GPUs because each frame was read out of GPU memory through a CPU mapping that is not cached: about three new frames per second at 2560x1440. The patch reads the frame back through the GPU and keeps the CPU mapping as the fallback.
+`aurora-0005` is not part of that pull request; it is proposed upstream as [linuxdeepin/deepin-screen-recorder#1130](https://github.com/linuxdeepin/deepin-screen-recorder/pull/1130). Recordings were choppy on Apple GPUs because each frame was read out of GPU memory through a CPU mapping that is not cached: about three new frames per second at 2560x1440. The patch reads the frame back through the GPU and keeps the CPU mapping as the fallback.
 
 ### Patch100: [`aurora-0001-backport-repair-treeland-recording-session-lifecycle.patch`](aurora-0001-backport-repair-treeland-recording-session-lifecycle.patch)
 
