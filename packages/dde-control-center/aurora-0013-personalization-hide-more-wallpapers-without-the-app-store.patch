@@ -1,0 +1,152 @@
+From: aurora-silicon-dde <noreply@invalid>
+Date: Sun, 27 Dec 2026 12:00:00 -0300
+Subject: [PATCH] personalization: hide "More Wallpapers" without the app store
+
+The "More Wallpapers" button of the theme list asks the app store of
+deepin, over D-Bus, to search for themes.  Nothing owns
+com.home.appstore.client on a distribution without that store, the error
+of the call is not looked at, and the button does nothing.
+
+Only show the button, and only let the keyboard reach it, when the
+service is running or can be started by D-Bus.  The deepin-app-store
+package installs a D-Bus service file for that name, so on deepin the
+button is there whether the store is open or not.
+---
+ .../operation/personalizationworker.cpp       | 22 +++++++++++++++++--
+ .../operation/personalizationworker.h         |  1 +
+ .../qml/ThemeSelectView.qml                   | 18 +++++++++------
+ 3 files changed, 32 insertions(+), 9 deletions(-)
+
+diff --git a/src/plugin-personalization/operation/personalizationworker.cpp b/src/plugin-personalization/operation/personalizationworker.cpp
+index 269ae73..ad8528a 100644
+--- a/src/plugin-personalization/operation/personalizationworker.cpp
++++ b/src/plugin-personalization/operation/personalizationworker.cpp
+@@ -19,6 +19,8 @@
+ #include <QJsonArray>
+ #include <QCollator>
+ #include <QJsonDocument>
++#include <QDBusConnection>
++#include <QDBusConnectionInterface>
+ #include <QDBusError>
+ #include <QLoggingCategory>
+ #include <QTimer>
+@@ -46,6 +48,7 @@ constexpr auto SIZE_MODE_KEY = "sizeMode";
+ constexpr auto WALLPAPER_TYPE_CUSTOM = "custom";
+ constexpr auto WALLPAPER_TYPE_SOLID = "solid";
+ constexpr auto SCROLLBAR_POLICY_KEY = "scrollBarPolicy";
++constexpr auto APP_STORE_SERVICE = "com.home.appstore.client";
+ 
+ PersonalizationWorker::PersonalizationWorker(PersonalizationModel *model, QObject *parent)
+     : QObject(parent)
+@@ -650,11 +653,26 @@ void PersonalizationWorker::setScrollBarPolicy(int policy)
+     m_personalizationDBusProxy->setScrollBarPolicy( policy);
+ }
+ 
++// The themes come from the app store of deepin, which other distributions do
++// not have.  It does not have to be running: D-Bus starts it on demand.
++bool PersonalizationWorker::canDownloadTheme() const
++{
++    QDBusConnectionInterface *interface = QDBusConnection::sessionBus().interface();
++    if (!interface)
++        return false;
++
++    if (interface->isServiceRegistered(APP_STORE_SERVICE))
++        return true;
++
++    const QStringList activatableServices = interface->activatableServiceNames();
++    return activatableServices.contains(APP_STORE_SERVICE);
++}
++
+ void PersonalizationWorker::goDownloadTheme()
+ {
+-    DDBusSender().interface("com.home.appstore.client")
++    DDBusSender().interface(APP_STORE_SERVICE)
+     .path("/com/home/appstore/client")
+-    .service("com.home.appstore.client")
++    .service(APP_STORE_SERVICE)
+     .method("openBusinessUri")
+     .arg(QString("searchApp?keyword=theme")).call();
+ }
+diff --git a/src/plugin-personalization/operation/personalizationworker.h b/src/plugin-personalization/operation/personalizationworker.h
+index fb78726..cfd6888 100644
+--- a/src/plugin-personalization/operation/personalizationworker.h
++++ b/src/plugin-personalization/operation/personalizationworker.h
+@@ -39,6 +39,7 @@ public Q_SLOTS:
+     void setDiabledCompactToTitleHeight();
+     void setScrollBarPolicy(int policy);
+     void setCompactDisplay(bool value);
++    bool canDownloadTheme() const;
+     void goDownloadTheme();
+     inline bool wallpaperIsValid(WallpaperItemPtr wallpaper) { return !wallpaper.isNull(); }
+ 
+diff --git a/src/plugin-personalization/qml/ThemeSelectView.qml b/src/plugin-personalization/qml/ThemeSelectView.qml
+index 3a2ae4c..bc740f5 100644
+--- a/src/plugin-personalization/qml/ThemeSelectView.qml
++++ b/src/plugin-personalization/qml/ThemeSelectView.qml
+@@ -24,6 +24,10 @@ FocusScope {
+         listview.decrementCurrentIndex()
+     }
+ 
++    // "More Wallpapers" opens the app store, so it is only there when the store is
++    readonly property bool canDownloadTheme: dccData.worker.canDownloadTheme()
++    readonly property int extraItemCount: canDownloadTheme ? 1 : 0
++
+     property int focusedThemeIndex: 0
+     // 记录上次的模型数量，用于判断是否真正需要重置焦点
+     property int lastModelCount: dccData.model.globalThemeViewModel ? dccData.model.globalThemeViewModel.rowCount() : 0
+@@ -51,8 +55,7 @@ FocusScope {
+     }
+ 
+     Keys.onRightPressed: {
+-        // +1 for "More Wallpapers"
+-        var totalCount = dccData.model.globalThemeViewModel.rowCount() + 1
++        var totalCount = dccData.model.globalThemeViewModel.rowCount() + root.extraItemCount
+         if (focusedThemeIndex < totalCount - 1) {
+             focusedThemeIndex++
+             var pageIndex = Math.floor(focusedThemeIndex / (listview.gridMaxColumns * listview.gridMaxRows))
+@@ -69,7 +72,7 @@ FocusScope {
+     }
+ 
+     Keys.onDownPressed: {
+-        var totalCount = dccData.model.globalThemeViewModel.rowCount() + 1
++        var totalCount = dccData.model.globalThemeViewModel.rowCount() + root.extraItemCount
+         if (focusedThemeIndex + listview.gridMaxColumns < totalCount) {
+             focusedThemeIndex += listview.gridMaxColumns
+         }
+@@ -88,7 +91,7 @@ FocusScope {
+             var themeId = dccData.model.globalThemeViewModel.data(dccData.model.globalThemeViewModel.index(focusedThemeIndex, 0), themeIdRole)
+             listview.selectTheme = themeId
+             dccData.worker.setGlobalTheme(themeId)
+-        } else {
++        } else if (canDownloadTheme) {
+             // "More Wallpapers" button
+             dccData.worker.goDownloadTheme()
+         }
+@@ -122,7 +125,8 @@ FocusScope {
+             property int gridMaxRows: 2
+ 
+             property string selectTheme: ""
+-            model: Math.ceil((dccData.model.globalThemeViewModel.rowCount()  + 1) / (2 * gridMaxColumns))
++            // At least one page: the themes may be loaded after the page is created
++            model: Math.max(1, Math.ceil((dccData.model.globalThemeViewModel.rowCount() + root.extraItemCount) / (2 * gridMaxColumns)))
+             spacing: 0
+             clip: true
+             orientation: ListView.Horizontal
+@@ -232,7 +236,7 @@ FocusScope {
+                 GridLayout {
+                     id: gridLayout
+                     anchors.left: parent.left
+-                    property int contentCount: repeater.count + 1
++                    property int contentCount: repeater.count + root.extraItemCount
+                     width: contentCount < columns ? contentCount * (listview.itemWidth + listview.itemSpacing) : parent.width
+                     height: contentCount <= columns ? parent.height / 2 : parent.height
+                     rowSpacing: 0
+@@ -251,7 +255,7 @@ FocusScope {
+                         id: moreWallpapersItem
+                         Layout.fillHeight: true
+                         Layout.fillWidth: true
+-                        visible: index === listview.model - 1
++                        visible: root.canDownloadTheme && index === listview.model - 1
+                         color: "transparent"
+                         property int itemGlobalIndex: dccData.model.globalThemeViewModel.rowCount()
+                         property bool isFocused: root.activeFocus && root.focusedThemeIndex === itemGlobalIndex

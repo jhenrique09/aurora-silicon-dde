@@ -1,6 +1,6 @@
 Name:           dde-control-center
 Version:        6.3.2
-Release:        2%{?dist}.aurora10
+Release:        2%{?dist}.aurora11
 Summary:        Control center for the Deepin desktop environment
 License:        GPL-3.0-or-later
 URL:            https://github.com/linuxdeepin/dde-control-center
@@ -33,6 +33,8 @@ Patch109:       https://raw.githubusercontent.com/jhenrique09/aurora-silicon-dde
 Patch110:       https://raw.githubusercontent.com/jhenrique09/aurora-silicon-dde/refs/heads/main/packages/dde-control-center/aurora-0011-systeminfo-show-the-name-logo-and-site-of-a-fedora-remix.patch
 # aurora: the About page says "Treeland (Wayland)" in a Treeland session
 Patch111:       https://raw.githubusercontent.com/jhenrique09/aurora-silicon-dde/refs/heads/main/packages/dde-control-center/aurora-0012-systeminfo-name-treeland-as-the-graphics-platform.patch
+# aurora: no "More Wallpapers" button without the deepin app store that it opens
+Patch112:       https://raw.githubusercontent.com/jhenrique09/aurora-silicon-dde/refs/heads/main/packages/dde-control-center/aurora-0013-personalization-hide-more-wallpapers-without-the-app-store.patch
 
 BuildRequires:  cmake
 BuildRequires:  gcc-c++

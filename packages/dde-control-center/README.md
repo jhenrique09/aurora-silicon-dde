@@ -6,7 +6,7 @@ and how to build them.
 
 ## Aurora Silicon DDE changes
 
-Packaged as `dde-control-center 6.3.2-2.aurora10`. Display page: the Main Screen selector, the Identify labels and readable monitor names. Accounts page: fingerprint enrollment in a Treeland session. About page: the name, edition, logo and site that a remix of Fedora has in `os-release`, and Treeland as the graphics platform.
+Packaged as `dde-control-center 6.3.2-2.aurora11`. Display page: the Main Screen selector, the Identify labels and readable monitor names. Accounts page: fingerprint enrollment in a Treeland session. About page: the name, edition, logo and site that a remix of Fedora has in `os-release`, and Treeland as the graphics platform. Personalization page: no "More Wallpapers" button where the app store it opens is missing.
 
 The fingerprint page talks to [`dde-fprintd-bridge`](../dde-fprintd-bridge/README.md); without it the page stays hidden.
 
@@ -123,3 +123,12 @@ page of KDE shows all four from there.
 The "Graphics Platform" row of the "About This PC" page says "Wayland"
 in a Treeland session.  That is the protocol, and several translations
 label the row as the display server, which on Wayland is the compositor.
+
+### Patch112: [`aurora-0013-personalization-hide-more-wallpapers-without-the-app-store.patch`](aurora-0013-personalization-hide-more-wallpapers-without-the-app-store.patch)
+
+**personalization: hide "More Wallpapers" without the app store**
+
+The "More Wallpapers" button of the theme list asks the app store of
+deepin, over D-Bus, to search for themes.  Nothing owns
+com.home.appstore.client on a distribution without that store, the error
+of the call is not looked at, and the button does nothing.
