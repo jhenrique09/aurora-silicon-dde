@@ -1,0 +1,104 @@
+From 75915e2f38eace2719d4a3dd604db110c314e776 Mon Sep 17 00:00:00 2001
+From: aurora-silicon-dde <noreply@invalid>
+Date: Sun, 27 Dec 2026 12:05:03 -0300
+Subject: [PATCH] renderer: do not let a border without a fill occlude
+
+Qt generates no geometry for the fill of a Rectangle whose color is
+transparent, and turns blending off for its material when the border is
+opaque. The damage tree took such a material for "the whole bounding rect
+is opaque" and culled everything below the rectangle, although only the
+border itself covers anything.
+
+The frame of a window decoration is such a rectangle. With square corners
+and an opaque border color, the surface inside it was not drawn at all.
+The dock of dde-shell gets there in the dark theme: the alpha of its border
+follows the window opacity of the user plus 20/255, so the dock vanished
+from an opacity of 92% on and came back below that. With rounded corners
+Qt uses the antialiased material, which is always blended.
+
+Take a rectangle without fill and gradient as not opaque. Losing the
+occlusion of the border itself costs nothing noticeable.
+---
+ .../qtquick/scenegraph/wsgbatchrenderer.cpp   | 12 +++++--
+ .../unit_tests/test_wsgdamage_visual/main.cpp | 33 +++++++++++++++++++
+ 2 files changed, 43 insertions(+), 2 deletions(-)
+
+diff --git a/waylib/src/server/qtquick/scenegraph/wsgbatchrenderer.cpp b/waylib/src/server/qtquick/scenegraph/wsgbatchrenderer.cpp
+index 4d4a12b..921bb64 100644
+--- a/waylib/src/server/qtquick/scenegraph/wsgbatchrenderer.cpp
++++ b/waylib/src/server/qtquick/scenegraph/wsgbatchrenderer.cpp
+@@ -1489,10 +1489,18 @@ struct Renderer::DamageTree
+         }
+         if (auto *rect = dynamic_cast<QSGBasicInternalRectangleNode*>(sg)) {
+             const QColor color = W_PRIVATE_MEMBER(*rect, WSG_QSGBasicInternalRect_m_color{ });
++            const QGradientStops stops =
++                W_PRIVATE_MEMBER(*rect, WSG_QSGBasicInternalRect_m_gradient_stops{ });
++            // Without a fill Qt only generates the border, and turns blending
++            // off when that is opaque. The material then looks opaque, but the
++            // inside of the bounding rect is a hole: it must not occlude.
++            if (color.alpha() == 0 && stops.isEmpty()) {
++                geo->setFullyOpaque(false);
++                return true;
++            }
+             if (color.alpha() < 255)
+                 return false;
+-            if (!gradientStopsOpaque(
+-                    W_PRIVATE_MEMBER(*rect, WSG_QSGBasicInternalRect_m_gradient_stops{ })))
++            if (!gradientStopsOpaque(stops))
+                 return false;
+             const qreal rad = internalRectangleRadius(*rect);
+             const QRectF box = geo->boundingRect();
+diff --git a/waylib/tests/unit_tests/test_wsgdamage_visual/main.cpp b/waylib/tests/unit_tests/test_wsgdamage_visual/main.cpp
+index 68618a5..e2c8b03 100644
+--- a/waylib/tests/unit_tests/test_wsgdamage_visual/main.cpp
++++ b/waylib/tests/unit_tests/test_wsgdamage_visual/main.cpp
+@@ -922,6 +922,7 @@ private Q_SLOTS:
+     void node_shaderEffect_moveAndTint();
+     void node_matrix_unionsOldAndNew();
+     void node_opaqueCover_hidesDamageUnderneath();
++    void node_opaqueBorderWithoutFill_keepsContentUnderneath();
+     void highlight_viewportRotation_data();
+     void highlight_viewportRotation();
+     void highlight_viewportScale_data();
+@@ -1780,6 +1781,38 @@ void WSGDamageDebugVisualTest::node_opaqueCover_hidesDamageUnderneath()
+     QVERIFY(expectRegionAvoids(snap, outputRect(named("sentinel")), "opaque cover sentinel"));
+ }
+ 
++void WSGDamageDebugVisualTest::node_opaqueBorderWithoutFill_keepsContentUnderneath()
++{
++    QVERIFY(resetPlainScene());
++
++    // The border of a window decoration: no fill, square corners, on top of
++    // the client content. Only the frame itself may hide what is underneath.
++    // The content is a texture, like a surface: a batch is only skipped when
++    // everything in it is covered, and a plain rectangle shares its batch.
++    QQmlComponent component(qmlEngine(m_scene));
++    component.setData("import QtQuick; Item { x: 700; y: 20; z: 1000; width: 80; height: 40;"
++                      " property alias frameColor: frame.border.color;"
++                      " Rectangle { anchors.fill: parent; color: \"#cc3333\"; layer.enabled: true }"
++                      " Rectangle { id: frame; anchors.fill: parent; color: \"transparent\";"
++                      " border.width: 1; border.color: \"#80000000\" } }",
++                      QUrl());
++    std::unique_ptr<QQuickItem> content(qobject_cast<QQuickItem*>(component.create()));
++    QVERIFY2(content, qPrintable(component.errorString()));
++    content->setParentItem(m_scene);
++
++    const QPoint inside = outputRect(content.get()).center();
++    captureRealDamage();
++    QVERIFY(forceFullFlush());
++    QCOMPARE(captureOrSkip().buffer.pixelColor(inside), QColor("#cc3333"));
++
++    // An opaque border turns blending off for the whole rectangle node.
++    // Culling only uses settled damage data, which a forced draw bypasses.
++    QVERIFY(content->setProperty("frameColor", QColor(Qt::black)));
++    captureRealDamage();
++    QVERIFY(forceFullFlush());
++    QCOMPARE(captureOrSkip().buffer.pixelColor(inside), QColor("#cc3333"));
++}
++
+ void WSGDamageDebugVisualTest::highlight_viewportRotation_data()
+ {
+     QTest::addColumn<qreal>("itemRotation");
+-- 
+2.56.1
+

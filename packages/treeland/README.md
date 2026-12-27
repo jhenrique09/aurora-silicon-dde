@@ -6,7 +6,7 @@ and how to build them.
 
 ## Aurora Silicon DDE changes
 
-Packaged as `treeland 0.12.6-4.20261226git.aurora10`. Brightness of a panel that has a backlight and no gamma LUT, with a perceptual curve; corner radius of popups shown again; the Info key; lines around a software cursor; night light through the color matrix of the CRTC; fingerprint on the lock screen; a mode list that changes in a running session; a transient white point.
+Packaged as `treeland 0.12.6-4.20261226git.aurora14`. Brightness of a panel that has a backlight and no gamma LUT, with a perceptual curve; corner radius of popups shown again; the Info key; lines around a software cursor; the dock that vanished with a high window opacity; selections lost in Zed while fcitx5 runs; menus that opened on the screen next to a maximized window; night light through the color matrix of the CRTC; fingerprint on the lock screen; a mode list that changes in a running session; a transient white point.
 
 Build the `ddm` and `dde-wlroots` of this project first: the spec needs `ddm-devel(fingerprint-unlock)` and the `.aurora3` dde-wlroots, which is linked statically.
 
@@ -85,6 +85,37 @@ image was too large and was scaled down: with the internal panel at
 175% and an external display at 125%, the 48 pixel image covered 34.29
 pixels of the external display.
 
+### Patch107: [`aurora-0008-renderer-do-not-let-a-border-without-fill-occlude.patch`](aurora-0008-renderer-do-not-let-a-border-without-fill-occlude.patch)
+
+**renderer: do not let a border without a fill occlude**
+
+Qt generates no geometry for the fill of a Rectangle whose color is
+transparent, and turns blending off for its material when the border is
+opaque. The damage tree took such a material for "the whole bounding rect
+is opaque" and culled everything below the rectangle, although only the
+border itself covers anything.
+
+### Patch108: [`aurora-0009-text-input-v3-only-clear-a-preedit-the-client-shows.patch`](aurora-0009-text-input-v3-only-clear-a-preedit-the-client-shows.patch)
+
+**text-input-v3: only clear a preedit the client shows**
+
+A commit of the input method without set_preedit_string was forwarded as an
+empty preedit_string every time. That is right while the client shows
+composing text, which has to go away, but the event also replaces the
+selected text of the client, and fcitx5 answers every done with an empty
+commit. A client that reports its cursor rectangle therefore got an empty
+preedit after each cursor movement.
+
+### Patch109: [`aurora-0010-popup-keep-a-popup-anchored-at-the-output-edge-on-its-output.patch`](aurora-0010-popup-keep-a-popup-anchored-at-the-output-edge-on-its-output.patch)
+
+**popup: keep a popup anchored at the output edge on its output**
+
+The output a popup is constrained to is the one that contains its anchor
+point. For an anchor on the right or bottom side, that point is the
+exclusive edge of the anchor rect. When the rect ends where the output ends,
+as the buttons at the end of the toolbar of a maximized window do, the point
+is the first pixel of the next output, and the popup was moved there.
+
 ### Patch201: [`aurora-0201-output-apply-color-temperature-through-color-matrix.patch`](aurora-0201-output-apply-color-temperature-through-color-matrix.patch)
 
 **output: apply the color temperature through the color matrix without a gamma LUT**
@@ -141,3 +172,14 @@ adjustment, such as a service that follows an ambient light sensor which
 reports the color of the light, has nowhere to go. Writing through the
 picture control would overwrite the value the user chose, save its own
 value on every step of a fade and move the slider in the Control Center.
+
+### Patch402: [`aurora-0103-lockscreen-keep-the-fingerprint-reader-listening.patch`](aurora-0103-lockscreen-keep-the-fingerprint-reader-listening.patch)
+
+**lockscreen: keep the fingerprint reader listening while the screen is lit**
+
+A lock that lasted a few minutes took the password only. The reader waits
+for 30 seconds, and the greeter started it again at most ten times per lock,
+on activity. The HoverHandler of the lock screen counted as activity, and it
+reported a point whenever a conversation ended: in the log the next one
+starts within the same second every time, also on a screen that was off with
+nobody there. All ten were used up within five and a half minutes.

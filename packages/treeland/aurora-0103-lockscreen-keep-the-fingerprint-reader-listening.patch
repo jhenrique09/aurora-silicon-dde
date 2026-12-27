@@ -1,0 +1,1071 @@
+From: aurora-silicon-dde <noreply@invalid>
+Date: Sun, 27 Dec 2026 11:52:48 -0300
+Subject: [PATCH] lockscreen: keep the fingerprint reader listening while the screen is lit
+
+A lock that lasted a few minutes took the password only. The reader waits
+for 30 seconds, and the greeter started it again at most ten times per lock,
+on activity. The HoverHandler of the lock screen counted as activity, and it
+reported a point whenever a conversation ended: in the log the next one
+starts within the same second every time, also on a screen that was off with
+nobody there. All ten were used up within five and a half minutes.
+
+How long a fingerprint may be used is not up to the lock screen. DDM and the
+reader know, and with version 2 of its messages DDM says so (LockedOut and
+PasswordRequired). Take the limits out of the greeter:
+
+- The new class FingerprintReader holds the state machine. While an output
+  is lit, a conversation that timed out is followed by the next one. On a
+  dark screen the reader rests until an output is switched on or there is
+  input. OutputManager reports the first, IdleManager the second, which only
+  sees events of input devices. The HoverHandler is gone.
+- After a rejected finger the reader is started again until DDM says that
+  there were too many.
+- A reader that is busy or gone is asked again after a growing pause. Before,
+  one refusal took it away for the rest of the lock.
+- "Too many attempts" is shown for exactly that, and a password that is due
+  has a text of its own.
+
+The conversations stay short on purpose: DDM and the reader check at the
+start of each whether a fingerprint may be used.
+
+Applies on top of aurora-0102 and needs ddm-devel(fingerprint-unlock) >= 2.
+---
+ src/CMakeLists.txt                                 |   2 +
+ src/core/waylandserver.cpp                         |   7 +
+ src/greeter/fingerprintreader.cpp                  | 154 ++++++++++++++
+ src/greeter/fingerprintreader.h                    |  92 +++++++++
+ src/greeter/greeterproxy.cpp                       | 156 ++++----------
+ src/greeter/greeterproxy.h                         |  55 ++---
+ src/idle/idlemanager.cpp                           |   1 +
+ src/idle/idlemanager.h                             |   4 +
+ src/output/outputmanager.cpp                       |   8 +
+ src/output/outputmanager.h                         |   4 +
+ src/plugins/lockscreen/qml/LockView.qml            |   6 -
+ src/plugins/lockscreen/qml/UserInput.qml           |   5 +-
+ .../lockscreen/translations/lockscreen.pt_BR.ts    |   5 +
+ tests/CMakeLists.txt                               |   1 +
+ tests/test_fingerprint_reader/CMakeLists.txt       |  19 ++
+ tests/test_fingerprint_reader/main.cpp             | 230 +++++++++++++++++++++
+ 16 files changed, 579 insertions(+), 170 deletions(-)
+
+diff --git a/src/CMakeLists.txt b/src/CMakeLists.txt
+index 6d861d0..db02d1e 100644
+--- a/src/CMakeLists.txt
++++ b/src/CMakeLists.txt
+@@ -180,6 +180,8 @@ qt_add_qml_module(libtreeland
+         core/windowconfigstore.h
+         $<$<OR:$<NOT:$<BOOL:${DISABLE_DDM}>>,$<BOOL:${EXT_SESSION_LOCK_V1}>>:lockscreen/lockscreen.h>
+         $<$<OR:$<NOT:$<BOOL:${DISABLE_DDM}>>,$<BOOL:${EXT_SESSION_LOCK_V1}>>:lockscreen/lockscreen.cpp>
++        greeter/fingerprintreader.cpp
++        greeter/fingerprintreader.h
+         $<$<NOT:$<BOOL:${DISABLE_DDM}>>:greeter/greeterproxy.cpp>
+         $<$<NOT:$<BOOL:${DISABLE_DDM}>>:greeter/greeterproxy.h>
+         $<$<NOT:$<BOOL:${DISABLE_DDM}>>:greeter/loginstatequery.cpp>
+diff --git a/src/core/waylandserver.cpp b/src/core/waylandserver.cpp
+index 358b9fe..ec35774 100644
+--- a/src/core/waylandserver.cpp
++++ b/src/core/waylandserver.cpp
+@@ -894,6 +894,13 @@ void WaylandServer::init(Treeland::Treeland *treeland, uint initialUid)
+             &UserModel::currentUserNameChanged,
+             m_greeterProxy,
+             &GreeterProxy::syncHasActiveSession);
++    // The lock screen listens for a finger while somebody could see it.
++    const auto updateScreenLit = [this] {
++        m_greeterProxy->setScreenLit(m_outputManager->isAnyOutputLit());
++    };
++    connect(m_outputManager, &OutputManager::outputPowerChanged, m_greeterProxy, updateScreenLit);
++    connect(m_outputManager, &OutputManager::outputsChanged, m_greeterProxy, updateScreenLit);
++    connect(m_idleManager, &IdleManager::activity, m_greeterProxy, &GreeterProxy::userActivity);
+ #endif
+ 
+     engine->setContextForObject(m_renderWindow, engine->rootContext());
+diff --git a/src/greeter/fingerprintreader.cpp b/src/greeter/fingerprintreader.cpp
+new file mode 100644
+index 0000000..c13b928
+--- /dev/null
++++ b/src/greeter/fingerprintreader.cpp
+@@ -0,0 +1,154 @@
++// Copyright (C) 2026 UnionTech Software Technology Co., Ltd.
++// SPDX-License-Identifier: Apache-2.0 OR LGPL-3.0-only OR GPL-2.0-only OR GPL-3.0-only
++
++#include "fingerprintreader.h"
++
++#include <algorithm>
++
++// A reader that cannot be used is asked again after 1, 2, 4, 8, 16 and 30
++// seconds: sudo or a polkit dialog may be using it, or fprintd restarts. A
++// machine without a reader gives the same answer, so after that only the
++// user being there is a reason to ask again.
++static constexpr int kMaxUnavailable = 6;
++static constexpr int kMaxPauses = 30;
++
++FingerprintReader::FingerprintReader(QObject *parent, int pauseMs)
++    : QObject(parent)
++    , m_pauseMs(pauseMs)
++{
++    m_timer.setSingleShot(true);
++    connect(&m_timer, &QTimer::timeout, this, [this] {
++        if (m_phase != Phase::Waiting)
++            return;
++        if (m_lit && m_unavailable < kMaxUnavailable)
++            start();
++        else
++            m_phase = Phase::Idle;
++    });
++}
++
++void FingerprintReader::setUser(const QString &user)
++{
++    // Whatever the phase, it stands until another user is wanted.
++    if (m_user == user)
++        return;
++
++    const bool replacing = m_phase != Phase::Off;
++    if (replacing) {
++        // Sent in every phase: it costs nothing when DDM is not listening,
++        // and it ends a conversation this side lost track of.
++        Q_EMIT stopRequested();
++    }
++    reset();
++    if (user.isEmpty())
++        return;
++
++    m_user = user;
++    if (replacing)
++        startIn(m_pauseMs); // fprintd has to release the reader first
++    else if (m_lit)
++        start();
++    else
++        m_phase = Phase::Idle;
++}
++
++void FingerprintReader::reset()
++{
++    m_timer.stop();
++    m_phase = Phase::Off;
++    m_user.clear();
++    m_unavailable = 0;
++    setPrompt(NoPrompt);
++}
++
++void FingerprintReader::setScreenLit(bool lit)
++{
++    if (m_lit == lit)
++        return;
++    m_lit = lit;
++    // A conversation that runs when the screen goes dark ends by itself.
++    if (lit)
++        userActivity();
++}
++
++void FingerprintReader::userActivity()
++{
++    if (m_phase != Phase::Idle)
++        return;
++    if (m_unavailable >= kMaxUnavailable) {
++        // Once more, and no other time before the longest pause is over.
++        m_unavailable = kMaxUnavailable - 1;
++    }
++    start();
++}
++
++void FingerprintReader::handleStatus(const QString &user, Status status)
++{
++    // Late news of a conversation this lock screen already gave up.
++    if (m_phase != Phase::Running || user != m_user)
++        return;
++
++    switch (status) {
++    case Status::Listening:
++        m_unavailable = 0;
++        // PAM prompts again after every rejected touch. Keep saying that the
++        // last one was rejected, so that the hint does not flip back and forth.
++        if (m_prompt != NoMatch)
++            setPrompt(Ready);
++        break;
++    case Status::Retry:
++        m_unavailable = 0;
++        setPrompt(NoMatch);
++        break;
++    case Status::Failed:
++        // DDM counts the fingers and says when there were too many.
++        // The pause is there to lift the finger.
++        startIn(m_pauseMs);
++        break;
++    case Status::TimedOut:
++        m_unavailable = 0;
++        if (m_lit) {
++            // Nobody touched the reader for a while: the last rejected finger
++            // is old news. The hint stays, because the reader does.
++            setPrompt(Ready);
++            start();
++        } else {
++            m_phase = Phase::Idle;
++            setPrompt(NoPrompt);
++        }
++        break;
++    case Status::Unavailable:
++        setPrompt(NoPrompt);
++        startIn(m_pauseMs * std::min(1 << m_unavailable, kMaxPauses));
++        ++m_unavailable;
++        break;
++    case Status::LockedOut:
++        m_phase = Phase::Blocked;
++        setPrompt(TooManyAttempts);
++        break;
++    case Status::PasswordRequired:
++        m_phase = Phase::Blocked;
++        setPrompt(PasswordRequired);
++        break;
++    }
++}
++
++void FingerprintReader::start()
++{
++    m_phase = Phase::Running;
++    Q_EMIT startRequested(m_user);
++}
++
++void FingerprintReader::startIn(int ms)
++{
++    m_phase = Phase::Waiting;
++    m_timer.start(ms);
++}
++
++void FingerprintReader::setPrompt(Prompt prompt)
++{
++    if (m_prompt == prompt)
++        return;
++    m_prompt = prompt;
++    Q_EMIT promptChanged();
++}
+diff --git a/src/greeter/fingerprintreader.h b/src/greeter/fingerprintreader.h
+new file mode 100644
+index 0000000..614620e
+--- /dev/null
++++ b/src/greeter/fingerprintreader.h
+@@ -0,0 +1,92 @@
++// Copyright (C) 2026 UnionTech Software Technology Co., Ltd.
++// SPDX-License-Identifier: Apache-2.0 OR LGPL-3.0-only OR GPL-2.0-only OR GPL-3.0-only
++
++#pragma once
++
++#include <QObject>
++#include <QString>
++#include <QTimer>
++
++/**
++ * When the lock screen asks DDM to listen for a fingerprint, and what it says
++ * about the reader.
++ *
++ * DDM and the reader decide when only the password helps: too many fingers
++ * that did not match, or a password that is due. This class has no limit of
++ * its own. It keeps the reader listening for as long as somebody could be
++ * looking at the lock screen, which is while an output is lit, and leaves it
++ * alone in between.
++ *
++ * One conversation lasts 30 seconds without a touch. It is started again and
++ * not made longer, because the reader and DDM check at the start whether a
++ * fingerprint may be used at all.
++ */
++class FingerprintReader : public QObject
++{
++    Q_OBJECT
++public:
++    /** Values of prompt(). UserInput.qml has a text for each. */
++    enum Prompt {
++        NoPrompt = 0,     // the reader is not in use
++        Ready,            // the reader listens
++        NoMatch,          // a touch was rejected, the reader still listens
++        TooManyAttempts,  // only the password helps: too many rejected fingers
++        PasswordRequired, // only the password helps: it was not used for too long
++    };
++    Q_ENUM(Prompt)
++
++    /** What DDM reports, see DDM::FingerprintState. */
++    enum class Status { Listening, Retry, Failed, TimedOut, Unavailable, LockedOut, PasswordRequired };
++
++    /** @p pauseMs is the shortest pause between two conversations. */
++    explicit FingerprintReader(QObject *parent = nullptr, int pauseMs = 1000);
++
++    /**
++     * Listen for a finger of @p user, or for nobody if it is empty. Call it
++     * with the same user as often as you like.
++     */
++    void setUser(const QString &user);
++    const QString &user() const { return m_user; }
++
++    /** Forget the conversation: the connection to DDM is gone. */
++    void reset();
++
++    /** Whether any output is lit. */
++    void setScreenLit(bool lit);
++
++    /** Input of the user. */
++    void userActivity();
++
++    void handleStatus(const QString &user, Status status);
++
++    Prompt prompt() const { return m_prompt; }
++
++Q_SIGNALS:
++    /** Ask DDM for a conversation. */
++    void startRequested(const QString &user);
++    /** Tell DDM to end it. */
++    void stopRequested();
++    void promptChanged();
++
++private:
++    enum class Phase {
++        Off,     // no user
++        Running, // DDM was asked to listen
++        Waiting, // DDM is asked when the timer fires
++        Idle,    // DDM is asked when the user is back
++        Blocked, // only the password helps
++    };
++
++    void start();
++    void startIn(int ms);
++    void setPrompt(Prompt prompt);
++
++    QString m_user;
++    Phase m_phase { Phase::Off };
++    Prompt m_prompt { NoPrompt };
++    bool m_lit { true };
++    // Conversations in a row that DDM could not even start.
++    int m_unavailable { 0 };
++    const int m_pauseMs;
++    QTimer m_timer;
++};
+diff --git a/src/greeter/greeterproxy.cpp b/src/greeter/greeterproxy.cpp
+index 134b95d..54209be 100644
+--- a/src/greeter/greeterproxy.cpp
++++ b/src/greeter/greeterproxy.cpp
+@@ -49,17 +49,6 @@
+ 
+ using namespace DDM;
+ 
+-// DDM limits the fingerprint conversations on its side as well. These keep
+-// the greeter from asking for more than it should.
+-
+-// Conversations started again after a rejected finger, per lock.
+-static constexpr int kFingerprintMaxRestarts = 2;
+-// Pause before such a conversation, so the user can lift the finger, and
+-// before the conversation of another user.
+-static constexpr int kFingerprintBackoffMs = 1000;
+-// Conversations started again by activity after the reader timed out, per lock.
+-static constexpr int kFingerprintMaxWakeups = 10;
+-
+ /////////////////////
+ // Local Functions //
+ /////////////////////
+@@ -176,13 +165,17 @@ GreeterProxy::GreeterProxy(QObject *parent)
+     });
+     m_undecided = CmdLine::ref().useLockScreen();
+ 
+-    m_fingerprintTimer = new QTimer(this);
+-    m_fingerprintTimer->setSingleShot(true);
+-    m_fingerprintTimer->setInterval(kFingerprintBackoffMs);
+-    connect(m_fingerprintTimer, &QTimer::timeout, this, [this] {
+-        if (m_fingerprintPhase == FingerprintPhase::Backoff)
+-            requestFingerprint();
++    connect(&m_fingerprintReader, &FingerprintReader::startRequested, this, [this](const QString &user) {
++        qCInfo(lcTlGreeter) << "Asking DDM to listen for a fingerprint of" << user;
++        SocketWriter(m_socket) << quint32(GreeterMessages::StartFingerprint) << user;
++    });
++    connect(&m_fingerprintReader, &FingerprintReader::stopRequested, this, [this] {
++        // Only a daemon that advertised the capability can frame the message.
++        if (m_fingerprintSupported && isConnected())
++            SocketWriter(m_socket) << quint32(GreeterMessages::StopFingerprint);
+     });
++    connect(&m_fingerprintReader, &FingerprintReader::promptChanged,
++            this, &GreeterProxy::fingerprintPromptChanged);
+ 
+     conn.connect(Logind::serviceName(),
+                  Logind::managerPath(),
+@@ -608,14 +601,6 @@ void GreeterProxy::syncHasActiveSession()
+ // Fingerprint on the lockscreen //
+ ///////////////////////////////////
+ 
+-void GreeterProxy::setFingerprintPrompt(int prompt)
+-{
+-    if (m_fingerprintPrompt == prompt)
+-        return;
+-    m_fingerprintPrompt = prompt;
+-    Q_EMIT fingerprintPromptChanged();
+-}
+-
+ void GreeterProxy::syncFingerprint()
+ {
+     auto *users = userModel();
+@@ -625,118 +610,48 @@ void GreeterProxy::syncFingerprint()
+     // screen takes the password, which is what unlocks the keyring. DDM
+     // enforces the same rule.
+     const bool wanted = m_fingerprintSupported && isConnected() && m_isLocked
+-        && m_hasActiveSession && !m_preparingForSleep && !user.isEmpty()
+-        && user != QLatin1String("dde");
+-    if (!wanted) {
+-        stopFingerprint();
+-        return;
+-    }
+-
+-    // Whatever the phase, it stands until the lock screen stops wanting the
+-    // reader for this user.
+-    if (m_fingerprintPhase != FingerprintPhase::Off && m_fingerprintUser == user)
+-        return;
+-
+-    const bool replacing = m_fingerprintPhase != FingerprintPhase::Off;
+-    stopFingerprint();
+-    m_fingerprintUser = user;
+-    m_fingerprintRestarts = 0;
+-    m_fingerprintWakeups = 0;
+-    if (replacing) {
+-        // Another user was shown until now. Give fprintd a moment to release
+-        // the reader from the conversation that was just stopped.
+-        m_fingerprintPhase = FingerprintPhase::Backoff;
+-        m_fingerprintTimer->start();
+-    } else {
+-        requestFingerprint();
+-    }
+-}
+-
+-void GreeterProxy::requestFingerprint()
+-{
+-    if (!m_fingerprintSupported || !isConnected() || m_fingerprintUser.isEmpty()) {
+-        stopFingerprint();
+-        return;
+-    }
+-
+-    qCInfo(lcTlGreeter) << "Asking DDM to listen for a fingerprint of" << m_fingerprintUser;
+-    m_fingerprintPhase = FingerprintPhase::Running;
+-    SocketWriter(m_socket) << quint32(GreeterMessages::StartFingerprint) << m_fingerprintUser;
++        && m_hasActiveSession && !m_preparingForSleep && user != QLatin1String("dde");
++    m_fingerprintReader.setUser(wanted ? user : QString());
+ }
+ 
+-void GreeterProxy::stopFingerprint()
++void GreeterProxy::onFingerprintStatus(const QString &user, quint32 state)
+ {
+-    if (m_fingerprintPhase == FingerprintPhase::Off)
+-        return;
+-
+-    // Sent in every phase: it costs nothing when DDM is not listening, and
+-    // it ends a conversation this side lost track of. Only a daemon that
+-    // advertised the capability can frame the message.
+-    if (m_fingerprintSupported && isConnected())
+-        SocketWriter(m_socket) << quint32(GreeterMessages::StopFingerprint);
+-
+-    m_fingerprintTimer->stop();
+-    m_fingerprintPhase = FingerprintPhase::Off;
+-    m_fingerprintUser.clear();
+-    setFingerprintPrompt(NoFingerprintPrompt);
+-}
+-
+-void GreeterProxy::onFingerprintStatus(const QString &user, quint32 state, const QString &text)
+-{
+-    // Late news of a conversation this lock screen already gave up.
+-    if (m_fingerprintPhase != FingerprintPhase::Running || user != m_fingerprintUser)
+-        return;
+-
+-    // The texts DDM sends along are those of PAM and are not shown.
+-    Q_UNUSED(text)
+-
++    using Status = FingerprintReader::Status;
++    // A state this greeter does not know is no reason to give up either.
++    Status status = Status::Unavailable;
+     switch (FingerprintState(state)) {
+     case FingerprintState::Listening:
+-        // PAM prompts again after every rejected touch. Keep saying that the
+-        // last one was rejected, so that the hint does not flip back and forth.
+-        if (m_fingerprintPrompt != FingerprintNoMatch)
+-            setFingerprintPrompt(FingerprintReady);
++        status = Status::Listening;
+         break;
+     case FingerprintState::Retry:
+-        setFingerprintPrompt(FingerprintNoMatch);
++        status = Status::Retry;
+         break;
+     case FingerprintState::Failed:
+-        if (m_fingerprintRestarts < kFingerprintMaxRestarts) {
+-            ++m_fingerprintRestarts;
+-            m_fingerprintPhase = FingerprintPhase::Backoff;
+-            m_fingerprintTimer->start();
+-        } else {
+-            m_fingerprintPhase = FingerprintPhase::Blocked;
+-            setFingerprintPrompt(FingerprintPasswordRequired);
+-        }
++        status = Status::Failed;
+         break;
+     case FingerprintState::TimedOut:
+-        m_fingerprintPhase = FingerprintPhase::Idle;
+-        setFingerprintPrompt(NoFingerprintPrompt);
++        status = Status::TimedOut;
++        break;
++    case FingerprintState::LockedOut:
++        status = Status::LockedOut;
++        break;
++    case FingerprintState::PasswordRequired:
++        status = Status::PasswordRequired;
+         break;
+     case FingerprintState::Unavailable:
+-    default:
+-        // Password only until the screen is locked again. Say so if touches
+-        // were rejected; a reader that was never usable is not mentioned.
+-        m_fingerprintPhase = FingerprintPhase::Blocked;
+-        setFingerprintPrompt(m_fingerprintPrompt == FingerprintNoMatch
+-                                 ? FingerprintPasswordRequired
+-                                 : NoFingerprintPrompt);
+         break;
+     }
++    m_fingerprintReader.handleStatus(user, status);
+ }
+ 
+-void GreeterProxy::userActivity()
++void GreeterProxy::setScreenLit(bool lit)
+ {
+-    if (m_fingerprintPhase != FingerprintPhase::Idle)
+-        return;
++    m_fingerprintReader.setScreenLit(lit);
++}
+ 
+-    if (m_fingerprintWakeups >= kFingerprintMaxWakeups) {
+-        m_fingerprintPhase = FingerprintPhase::Blocked;
+-        return;
+-    }
+-    ++m_fingerprintWakeups;
+-    requestFingerprint();
++void GreeterProxy::userActivity()
++{
++    m_fingerprintReader.userActivity();
+ }
+ 
+ ///////////////////////
+@@ -788,7 +703,7 @@ void GreeterProxy::disconnected()
+     // The daemon is gone and its conversation with it. The next one tells
+     // again whether it supports fingerprints.
+     m_fingerprintSupported = false;
+-    stopFingerprint();
++    m_fingerprintReader.reset();
+     Q_EMIT socketDisconnected();
+ }
+ 
+@@ -894,7 +809,8 @@ void GreeterProxy::readyRead()
+ 
+             qCDebug(lcTlGreeter) << "Message received from daemon: FingerprintStatus"
+                                  << user << state << text;
+-            onFingerprintStatus(user, state, text);
++            // The text is that of PAM and is not shown.
++            onFingerprintStatus(user, state);
+         } break;
+         case DaemonMessages::InformationMessage: {
+             QString message;
+diff --git a/src/greeter/greeterproxy.h b/src/greeter/greeterproxy.h
+index bfc7d2d..e920e3a 100644
+--- a/src/greeter/greeterproxy.h
++++ b/src/greeter/greeterproxy.h
+@@ -5,6 +5,7 @@
+ 
+ #include "QDBusContext"
+ #include "core/waylandserver.h"
++#include "greeter/fingerprintreader.h"
+ #include <QDBusObjectPath>
+ #include <QList>
+ #include <QObject>
+@@ -184,9 +185,9 @@ public:
+      * are not shown: they change with every touch and come in the locale of
+      * the daemon. QML elements show a text of their own for each value.
+      *
+-     * @return FingerprintPrompt value
++     * @return FingerprintReader::Prompt value
+      */
+-    inline int fingerprintPrompt() const { return m_fingerprintPrompt; };
++    inline int fingerprintPrompt() const { return m_fingerprintReader.prompt(); };
+ 
+     /////////////////////////////
+     // Public property setters //
+@@ -301,11 +302,14 @@ public Q_SLOTS:
+      */
+     void logout();
+ 
+-    /** @brief Report keyboard or pointer activity on the lock screen.
+-     * A fingerprint reader that timed out with nobody around listens again.
+-     */
++    /** @brief Report input of the user, on the lock screen or not. */
+     void userActivity();
+ 
++    /** @brief Report whether any output is lit.
++     * The fingerprint reader listens on a lock screen that can be seen.
++     */
++    void setScreenLit(bool lit);
++
+ private Q_SLOTS:
+ 
+     ///////////////////////
+@@ -441,41 +445,13 @@ private:
+     ///////////////////////////////////
+ 
+     /**
+-     * Fingerprint state for the user shown by the lockscreen, from the
+-     * moment the reader is wanted until it is not wanted any more.
+-     */
+-    /** Values of fingerprintPrompt. UserInput.qml has a text for each. */
+-    enum FingerprintPrompt {
+-        NoFingerprintPrompt = 0,     // the reader is not in use
+-        FingerprintReady,            // the reader listens
+-        FingerprintNoMatch,          // a touch was rejected, the reader still listens
+-        FingerprintPasswordRequired, // touches were rejected and the reader gave up
+-    };
+-
+-    enum class FingerprintPhase {
+-        Off,     ///< Not wanted: unlocked, login screen, asleep, no DDM support
+-        Running, ///< DDM was asked to listen
+-        Backoff, ///< DDM is asked shortly: a finger was rejected, or the user changed
+-        Idle,    ///< Nobody touched the reader, wait for activity
+-        Blocked, ///< Unavailable or too many rejected fingers: password only
+-    };
+-
+-    /**
+-     * @brief Start or stop the fingerprint conversation in DDM to match the
+-     * current state. Call it whenever something it depends on changes.
++     * @brief Listen for the user shown by the lockscreen, or for nobody.
++     * Call it whenever something it depends on changes.
+      */
+     void syncFingerprint();
+ 
+-    /** @brief Ask DDM to listen for a finger of m_fingerprintUser. */
+-    void requestFingerprint();
+-
+-    /** @brief Stop the conversation and leave the current phase. */
+-    void stopFingerprint();
+-
+     /** @brief Handle DaemonMessages::FingerprintStatus. */
+-    void onFingerprintStatus(const QString &user, quint32 state, const QString &text);
+-
+-    void setFingerprintPrompt(int prompt);
++    void onFingerprintStatus(const QString &user, quint32 state);
+ 
+     /////////////////////
+     // Property values //
+@@ -514,10 +490,5 @@ private:
+     bool m_handshakeEnabled { false };
+ 
+     bool m_fingerprintSupported { false };
+-    FingerprintPhase m_fingerprintPhase { FingerprintPhase::Off };
+-    QString m_fingerprintUser;
+-    int m_fingerprintRestarts { 0 };
+-    int m_fingerprintWakeups { 0 };
+-    QTimer *m_fingerprintTimer { nullptr };
+-    int m_fingerprintPrompt { NoFingerprintPrompt };
++    FingerprintReader m_fingerprintReader;
+ };
+diff --git a/src/idle/idlemanager.cpp b/src/idle/idlemanager.cpp
+index 9fbf28e..8abb2d7 100644
+--- a/src/idle/idlemanager.cpp
++++ b/src/idle/idlemanager.cpp
+@@ -47,6 +47,7 @@ void IdleManager::notifyActivity(WSeat *seat)
+ {
+     wlr_idle_notifier_v1_notify_activity(m_idleNotifier, seat->handle());
+     m_sinceActivity.restart();
++    Q_EMIT activity();
+ }
+ 
+ bool IdleManager::isScreensaverInhibited() const
+diff --git a/src/idle/idlemanager.h b/src/idle/idlemanager.h
+index 15ae1a2..9f0ef15 100644
+--- a/src/idle/idlemanager.h
++++ b/src/idle/idlemanager.h
+@@ -60,6 +60,10 @@ public:
+     qint64 idleMs() const;
+     QList<Inhibitor> inhibitors() const;
+ 
++Q_SIGNALS:
++    // Input on any seat. Emitted for every event.
++    void activity();
++
+ private:
+     struct IdleInhibitorEntry {
+         wlr_idle_inhibitor_v1 *inhibitor = nullptr;
+diff --git a/src/output/outputmanager.cpp b/src/output/outputmanager.cpp
+index 445ef49..384cc22 100644
+--- a/src/output/outputmanager.cpp
++++ b/src/output/outputmanager.cpp
+@@ -448,6 +448,7 @@ void OutputManager::connectOutputSignals(WAYLIB_SERVER_NAMESPACE::WOutput *outpu
+     }
+ 
+     // Publish physical changes through each Session's independent protocol.
++    connect(output, &WOutput::enabledChanged, this, &OutputManager::outputPowerChanged, Qt::UniqueConnection);
+     connect(output, &WOutput::modeChanged, this, &OutputManager::configurationChanged, Qt::UniqueConnection);
+     connect(output, &WOutput::scaleChanged, this, &OutputManager::configurationChanged, Qt::UniqueConnection);
+     connect(output, &WOutput::orientationChanged, this, &OutputManager::configurationChanged, Qt::UniqueConnection);
+@@ -1011,6 +1012,13 @@ void OutputManager::wakePoweredOffOutputs()
+     }
+ }
+ 
++bool OutputManager::isAnyOutputLit() const
++{
++    return std::any_of(m_outputs.cbegin(), m_outputs.cend(), [](const Output *output) {
++        return output && output->isActive() && output->isEnabled();
++    });
++}
++
+ void OutputManager::outputRemoved(WOutput *output)
+ {
+     if (!m_initialOutputScanFinished) {
+diff --git a/src/output/outputmanager.h b/src/output/outputmanager.h
+index 8663ece..8f124dc 100644
+--- a/src/output/outputmanager.h
++++ b/src/output/outputmanager.h
+@@ -100,6 +100,8 @@ public:
+     void requestAdditionalOutputs();
+     void applyMode(Mode mode);
+     void wakePoweredOffOutputs();
++    // Whether any output shows something, that is, is not switched off.
++    bool isAnyOutputLit() const;
+ 
+     void backendStarted();
+ 
+@@ -117,6 +119,8 @@ public:
+ Q_SIGNALS:
+     void modeChanged();
+     void outputsChanged();
++    // An output was switched on or off. See isAnyOutputLit().
++    void outputPowerChanged();
+     void configurationChanged();
+ 
+ private Q_SLOTS:
+diff --git a/src/plugins/lockscreen/qml/LockView.qml b/src/plugins/lockscreen/qml/LockView.qml
+index a3c7577..67ec177 100644
+--- a/src/plugins/lockscreen/qml/LockView.qml
++++ b/src/plugins/lockscreen/qml/LockView.qml
+@@ -40,12 +40,6 @@ FocusScope {
+         }
+     }
+ 
+-    // Somebody is at the machine: a fingerprint reader that gave up waiting
+-    // listens again.
+-    HoverHandler {
+-        onPointChanged: GreeterProxy.userActivity()
+-    }
+-
+     Loader {
+         id: leftAnimation
+         anchors.fill: parent
+diff --git a/src/plugins/lockscreen/qml/UserInput.qml b/src/plugins/lockscreen/qml/UserInput.qml
+index 02bd742..8456efc 100644
+--- a/src/plugins/lockscreen/qml/UserInput.qml
++++ b/src/plugins/lockscreen/qml/UserInput.qml
+@@ -18,7 +18,7 @@ Item {
+     property bool noPasswdLogin: false
+ 
+     // What to say about the fingerprint reader while it listens for the owner
+-    // of the locked session (GreeterProxy::FingerprintPrompt). Empty on the
++    // of the locked session (FingerprintReader::Prompt). Empty on the
+     // login screen and whenever the reader is not in use; the password works
+     // either way.
+     readonly property string fingerprintHint: {
+@@ -32,6 +32,8 @@ Item {
+             return qsTr("Fingerprint not recognized. Try again or enter the password")
+         case 3:
+             return qsTr("Too many attempts. Enter the password")
++        case 4:
++            return qsTr("Enter the password to use the fingerprint again")
+         default:
+             return ""
+         }
+@@ -195,7 +197,6 @@ Item {
+                 color: palette.windowText
+                 font: D.DTK.fontManager.t8
+                 Keys.onPressed: function (event) {
+-                    GreeterProxy.userActivity()
+                     if (!loginGroup.enteringOtherUser
+                             && (event.matches(StandardKey.Undo)
+                                 || event.matches(StandardKey.Redo))) {
+diff --git a/src/plugins/lockscreen/translations/lockscreen.pt_BR.ts b/src/plugins/lockscreen/translations/lockscreen.pt_BR.ts
+index 1f4b7e7..e21af93 100644
+--- a/src/plugins/lockscreen/translations/lockscreen.pt_BR.ts
++++ b/src/plugins/lockscreen/translations/lockscreen.pt_BR.ts
+@@ -103,6 +103,11 @@
+         <source>Too many attempts. Enter the password</source>
+         <translation>Excesso de tentativas. Digite a senha</translation>
+     </message>
++    <message>
++        <location filename="../qml/UserInput.qml"/>
++        <source>Enter the password to use the fingerprint again</source>
++        <translation>Digite a senha para voltar a usar a digital</translation>
++    </message>
+ </context>
+ <context>
+     <name>UserList</name>
+diff --git a/tests/CMakeLists.txt b/tests/CMakeLists.txt
+index 7692878..6df8826 100644
+--- a/tests/CMakeLists.txt
++++ b/tests/CMakeLists.txt
+@@ -17,6 +17,7 @@ add_subdirectory(test_cursor_output_scale)
+ add_subdirectory(test_animation_switches)
+ add_subdirectory(test_effect_levels)
+ add_subdirectory(test_shortcut_normalization)
++add_subdirectory(test_fingerprint_reader)
+ add_subdirectory(test_user_config_backend)
+ 
+ add_subdirectory(test_workspace_swipe)
+diff --git a/tests/test_fingerprint_reader/CMakeLists.txt b/tests/test_fingerprint_reader/CMakeLists.txt
+new file mode 100644
+index 0000000..8596a1c
+--- /dev/null
++++ b/tests/test_fingerprint_reader/CMakeLists.txt
+@@ -0,0 +1,19 @@
++find_package(Qt6 REQUIRED COMPONENTS Test)
++
++add_executable(test_fingerprint_reader main.cpp)
++
++target_link_libraries(test_fingerprint_reader
++    PRIVATE
++        libtreeland
++        Qt::Test
++)
++
++add_test(NAME test_fingerprint_reader COMMAND test_fingerprint_reader)
++
++set_property(TEST test_fingerprint_reader PROPERTY
++    ENVIRONMENT "QT_QPA_PLATFORM=offscreen"
++)
++
++set_property(TEST test_fingerprint_reader PROPERTY
++    TIMEOUT 30
++)
+diff --git a/tests/test_fingerprint_reader/main.cpp b/tests/test_fingerprint_reader/main.cpp
+new file mode 100644
+index 0000000..033ddb2
+--- /dev/null
++++ b/tests/test_fingerprint_reader/main.cpp
+@@ -0,0 +1,230 @@
++// Copyright (C) 2026 UnionTech Software Technology Co., Ltd.
++// SPDX-License-Identifier: Apache-2.0 OR LGPL-3.0-only OR GPL-2.0-only OR GPL-3.0-only
++
++#include "greeter/fingerprintreader.h"
++
++#include <QElapsedTimer>
++#include <QSignalSpy>
++#include <QTest>
++
++using Status = FingerprintReader::Status;
++
++class FingerprintReaderTest : public QObject
++{
++    Q_OBJECT
++
++    static constexpr int kPauseMs = 10;
++    const QString m_user = QStringLiteral("user");
++
++private Q_SLOTS:
++    void listensWhileLit();
++    void restsWhileDark();
++    void lockedInTheDark();
++    void failedMatches();
++    void passwordOnly_data();
++    void passwordOnly();
++    void busyReader();
++    void noReader();
++    void userChanges();
++    void lateNews();
++    void connectionLost();
++};
++
++// Somebody may come back hours later and use the reader at once.
++void FingerprintReaderTest::listensWhileLit()
++{
++    FingerprintReader reader(nullptr, kPauseMs);
++    QSignalSpy starts(&reader, &FingerprintReader::startRequested);
++    reader.setUser(m_user);
++    reader.setUser(m_user);
++    QCOMPARE(starts.count(), 1);
++    QCOMPARE(starts.first().first().toString(), m_user);
++    for (int i = 0; i < 1000; ++i) {
++        reader.handleStatus(m_user, Status::Listening);
++        QCOMPARE(reader.prompt(), FingerprintReader::Ready);
++        reader.handleStatus(m_user, Status::TimedOut);
++        QCOMPARE(reader.prompt(), FingerprintReader::Ready);
++        QCOMPARE(starts.count(), i + 2);
++    }
++    // Input does not ask twice.
++    reader.userActivity();
++    QCOMPARE(starts.count(), 1001);
++}
++
++void FingerprintReaderTest::restsWhileDark()
++{
++    FingerprintReader reader(nullptr, kPauseMs);
++    QSignalSpy starts(&reader, &FingerprintReader::startRequested);
++    reader.setUser(m_user);
++    reader.handleStatus(m_user, Status::Listening);
++    reader.setScreenLit(false);
++    reader.handleStatus(m_user, Status::TimedOut);
++    QCOMPARE(starts.count(), 1);
++    QCOMPARE(reader.prompt(), FingerprintReader::NoPrompt);
++    // Any number of times per lock.
++    for (int i = 0; i < 50; ++i) {
++        reader.setScreenLit(true);
++        QCOMPARE(starts.count(), 2 * i + 2);
++        reader.setScreenLit(false);
++        reader.handleStatus(m_user, Status::TimedOut);
++        QCOMPARE(starts.count(), 2 * i + 2);
++        reader.userActivity();
++        QCOMPARE(starts.count(), 2 * i + 3);
++        reader.handleStatus(m_user, Status::TimedOut);
++        QCOMPARE(starts.count(), 2 * i + 3);
++    }
++}
++
++void FingerprintReaderTest::lockedInTheDark()
++{
++    FingerprintReader reader(nullptr, kPauseMs);
++    QSignalSpy starts(&reader, &FingerprintReader::startRequested);
++    reader.setScreenLit(false);
++    reader.setUser(m_user);
++    QCOMPARE(starts.count(), 0);
++    reader.setScreenLit(true);
++    QCOMPARE(starts.count(), 1);
++}
++
++// DDM counts. A conversation that ends with a rejected finger is followed by
++// another one until DDM says otherwise.
++void FingerprintReaderTest::failedMatches()
++{
++    FingerprintReader reader(nullptr, kPauseMs);
++    QSignalSpy starts(&reader, &FingerprintReader::startRequested);
++    reader.setUser(m_user);
++    for (int i = 1; i <= 10; ++i) {
++        reader.handleStatus(m_user, Status::Retry);
++        QCOMPARE(reader.prompt(), FingerprintReader::NoMatch);
++        reader.handleStatus(m_user, Status::Failed);
++        QCOMPARE(starts.count(), i);
++        QCOMPARE(reader.prompt(), FingerprintReader::NoMatch);
++        QTRY_COMPARE(starts.count(), i + 1);
++        reader.handleStatus(m_user, Status::Listening);
++        QCOMPARE(reader.prompt(), FingerprintReader::NoMatch);
++    }
++    reader.handleStatus(m_user, Status::TimedOut);
++    QCOMPARE(reader.prompt(), FingerprintReader::Ready);
++}
++
++void FingerprintReaderTest::passwordOnly_data()
++{
++    QTest::addColumn<Status>("status");
++    QTest::addColumn<FingerprintReader::Prompt>("prompt");
++    QTest::newRow("locked out") << Status::LockedOut << FingerprintReader::TooManyAttempts;
++    QTest::newRow("password due") << Status::PasswordRequired << FingerprintReader::PasswordRequired;
++}
++
++void FingerprintReaderTest::passwordOnly()
++{
++    QFETCH(Status, status);
++    QFETCH(FingerprintReader::Prompt, prompt);
++    FingerprintReader reader(nullptr, kPauseMs);
++    QSignalSpy starts(&reader, &FingerprintReader::startRequested);
++    reader.setUser(m_user);
++    reader.handleStatus(m_user, status);
++    QCOMPARE(reader.prompt(), prompt);
++    reader.userActivity();
++    reader.setScreenLit(false);
++    reader.setScreenLit(true);
++    QTest::qWait(kPauseMs * 5);
++    QCOMPARE(starts.count(), 1);
++    QCOMPARE(reader.prompt(), prompt);
++    // The next lock, or a resume, asks DDM again.
++    reader.setUser(QString());
++    QCOMPARE(reader.prompt(), FingerprintReader::NoPrompt);
++    reader.setUser(m_user);
++    QCOMPARE(starts.count(), 2);
++}
++
++void FingerprintReaderTest::busyReader()
++{
++    FingerprintReader reader(nullptr, kPauseMs);
++    QSignalSpy starts(&reader, &FingerprintReader::startRequested);
++    reader.setUser(m_user);
++    for (int i = 1; i <= 4; ++i) {
++        reader.handleStatus(m_user, Status::Unavailable);
++        QCOMPARE(reader.prompt(), FingerprintReader::NoPrompt);
++        QTRY_COMPARE(starts.count(), i + 1);
++    }
++    reader.handleStatus(m_user, Status::Listening);
++    QCOMPARE(reader.prompt(), FingerprintReader::Ready);
++    reader.handleStatus(m_user, Status::TimedOut);
++    QCOMPARE(starts.count(), 6);
++}
++
++// A machine without a reader must not be asked for ever, nor for every event.
++void FingerprintReaderTest::noReader()
++{
++    FingerprintReader reader(nullptr, kPauseMs);
++    QSignalSpy starts(&reader, &FingerprintReader::startRequested);
++    connect(&reader, &FingerprintReader::startRequested, &reader, [&reader](const QString &user) {
++        QMetaObject::invokeMethod(&reader, [&reader, user] {
++            reader.handleStatus(user, Status::Unavailable);
++        }, Qt::QueuedConnection);
++    });
++    reader.setUser(m_user);
++    QTRY_COMPARE_WITH_TIMEOUT(starts.count(), 6, kPauseMs * 200);
++    QTest::qWait(kPauseMs * 80);
++    QCOMPARE(starts.count(), 6);
++    // A lot of input: once, and again after the longest pause.
++    QElapsedTimer clock;
++    clock.start();
++    while (clock.elapsed() < kPauseMs * 20) {
++        reader.userActivity();
++        QTest::qWait(1);
++    }
++    QCOMPARE(starts.count(), 7);
++    QTest::qWait(kPauseMs * 40);
++    reader.userActivity();
++    QCOMPARE(starts.count(), 8);
++}
++
++void FingerprintReaderTest::userChanges()
++{
++    FingerprintReader reader(nullptr, kPauseMs);
++    QSignalSpy starts(&reader, &FingerprintReader::startRequested);
++    QSignalSpy stops(&reader, &FingerprintReader::stopRequested);
++    reader.setUser(QString());
++    QCOMPARE(stops.count(), 0);
++    reader.setUser(m_user);
++    reader.setUser(QStringLiteral("other"));
++    QCOMPARE(stops.count(), 1);
++    QCOMPARE(starts.count(), 1);
++    QTRY_COMPARE(starts.count(), 2);
++    QCOMPARE(starts.last().first().toString(), QStringLiteral("other"));
++    // Unlocked while a conversation is about to start.
++    reader.handleStatus(QStringLiteral("other"), Status::Failed);
++    reader.setUser(QString());
++    QCOMPARE(stops.count(), 2);
++    QTest::qWait(kPauseMs * 5);
++    QCOMPARE(starts.count(), 2);
++}
++
++void FingerprintReaderTest::lateNews()
++{
++    FingerprintReader reader(nullptr, kPauseMs);
++    QSignalSpy starts(&reader, &FingerprintReader::startRequested);
++    reader.handleStatus(m_user, Status::LockedOut);
++    QCOMPARE(reader.prompt(), FingerprintReader::NoPrompt);
++    reader.setUser(m_user);
++    reader.handleStatus(QStringLiteral("other"), Status::LockedOut);
++    QCOMPARE(reader.prompt(), FingerprintReader::NoPrompt);
++    reader.handleStatus(m_user, Status::TimedOut);
++    QCOMPARE(starts.count(), 2);
++}
++
++void FingerprintReaderTest::connectionLost()
++{
++    FingerprintReader reader(nullptr, kPauseMs);
++    QSignalSpy starts(&reader, &FingerprintReader::startRequested);
++    QSignalSpy stops(&reader, &FingerprintReader::stopRequested);
++    reader.setUser(m_user);
++    reader.reset();
++    QCOMPARE(stops.count(), 0);
++    reader.setUser(m_user);
++    QCOMPARE(starts.count(), 2);
++}
++
++QTEST_GUILESS_MAIN(FingerprintReaderTest)
++#include "main.moc"

@@ -1,0 +1,232 @@
+From b2cd2bdbc3613793cb37c235fe695265d2f416d5 Mon Sep 17 00:00:00 2001
+From: aurora-silicon-dde <noreply@invalid>
+Date: Sun, 27 Dec 2026 13:15:52 -0300
+Subject: [PATCH] text-input-v3: only clear a preedit the client shows
+
+A commit of the input method without set_preedit_string was forwarded as an
+empty preedit_string every time. That is right while the client shows
+composing text, which has to go away, but the event also replaces the
+selected text of the client, and fcitx5 answers every done with an empty
+commit. A client that reports its cursor rectangle therefore got an empty
+preedit after each cursor movement.
+
+In Zed a selection made with the mouse vanished while it was dragged, and
+Shift+Left deleted the characters it selected.
+
+Remember whether the last preedit sent to the client had text, and send the
+empty one only then, on a commit of the input method and before leave. A
+done without preedit_string already means an empty preedit. Enable and
+disable end the session and reset it.
+---
+ tests/protocols/INDEX.md                      |  4 +-
+ .../wayland-text-input-unstable-v3/README.md  |  4 +-
+ .../wayland-text-input-unstable-v3.c          | 58 +++++++++++++++++--
+ .../server/protocols/private/wtextinputv3.cpp | 34 +++++++++--
+ 4 files changed, 88 insertions(+), 12 deletions(-)
+
+diff --git a/tests/protocols/INDEX.md b/tests/protocols/INDEX.md
+index be736ce..a7c54ed 100644
+--- a/tests/protocols/INDEX.md
++++ b/tests/protocols/INDEX.md
+@@ -102,7 +102,7 @@ xdg-shell 由共享 xdg-toplevel 夹具覆盖（多个 toplevel 测试复用）
+ | [wayland-security-context-v1](wayland-security-context-v1/README.md) | E | commit 后回读真实 `wlr_security_context_manager_v1::events.commit` 捕获的 app_id 与请求一致；第二连接经套接字建立 |
+ | [wayland-single-pixel-buffer-v1](wayland-single-pixel-buffer-v1/README.md) | E | 映射 toplevel + 单像素缓冲，回读真实 `wlr_surface::current.buffer_width/height` == 1×1 |
+ | [wayland-text-input-unstable-v1](wayland-text-input-unstable-v1/README.md) | E | 创建 text_input v1 + `activate`，回读真实 `WTextInputV1::activate` 信号被触发；裸 wl_surface 激活被忽略；fake input method commit 后断言空 preedit 被转发、丢焦点只发 `leave` |
+-| [wayland-text-input-unstable-v3](wayland-text-input-unstable-v3/README.md) | E | 创建 text_input v3 + enable/commit，回读真实 `wlr_text_input_v3::current_enabled` == true；fake input method 流程断言空 preedit/done 早于 `leave`、已 disable 时不发状态更新；文本框先于输入法 enable 时输入法上线补发 `activate`，输入法重启后重新激活，丢焦点后不激活；切走失焦立即停用且后续 `disable`/切回 `enable` 不重复停用并可正常再激活；未发 `set_cursor_rectangle` 时不下发伪造 `(0,0,0,0)` 且 `InputPopup` 暂不显示，收到后立即可见并正确定位 |
++| [wayland-text-input-unstable-v3](wayland-text-input-unstable-v3/README.md) | E | 创建 text_input v3 + enable/commit，回读真实 `wlr_text_input_v3::current_enabled` == true；fake input method 流程断言仅在客户端有组合文本时才转发空 preedit、空 preedit/done 早于 `leave`、已 disable 时不发状态更新；文本框先于输入法 enable 时输入法上线补发 `activate`，输入法重启后重新激活，丢焦点后不激活；切走失焦立即停用且后续 `disable`/切回 `enable` 不重复停用并可正常再激活；未发 `set_cursor_rectangle` 时不下发伪造 `(0,0,0,0)` 且 `InputPopup` 暂不显示，收到后立即可见并正确定位 |
+ | [wayland-viewporter](wayland-viewporter/README.md) | E | 映射 toplevel + `set_destination(320,240)`，回读真实 `wlr_surface::current.viewport` dst 状态 |
+ | [wayland-xdg-activation-v1](wayland-xdg-activation-v1/README.md) | E | `get_activation_token` + `activate`，回读真实 `ActivationManagerInterfaceV1::activateRequested` 信号的 disposition == Attention |
+ | [wayland-xdg-decoration-unstable-v1](wayland-xdg-decoration-unstable-v1/README.md) | E | 映射 toplevel + `set_mode`，回读 Client / Server；软件后端 SSD 的有效圆角为 0、客户区无圆角 input mask；切换 full proxy 不禁止请求的缩略图圆角，代理继承标题栏配置且仅在实际半径变化时通知 |
+@@ -193,7 +193,7 @@ request stub 算作 request 覆盖；生成的 client-protocol 文件本身不
+ | `security-context-v1` | `wlr_security_context_manager_v1::events.commit` 捕获的 app_id |
+ | `single-pixel-buffer-v1` | `wlr_surface::current.buffer_width/height` == 1×1 |
+ | `text-input-unstable-v1` | `WTextInputV1::activate` 信号被触发；空 preedit 被转发；丢焦点只发 `leave` |
+-| `text-input-unstable-v3` | `wlr_text_input_v3::current_enabled` == true；空 preedit/done 早于 `leave`；已 disable 时不发 preedit；输入法晚于文本框上线补发 `activate`，输入法重启后重新激活，键盘焦点已在其他客户端时不激活 |
++| `text-input-unstable-v3` | `wlr_text_input_v3::current_enabled` == true；没有组合文本时不转发空 preedit；空 preedit/done 早于 `leave`；已 disable 时不发 preedit；输入法晚于文本框上线补发 `activate`，输入法重启后重新激活，键盘焦点已在其他客户端时不激活 |
+ | `viewporter` | `wlr_surface::current.viewport` dst 状态 |
+ | `xdg-activation-v1` | `ActivationManagerInterfaceV1::activateRequested` 的 disposition == Attention |
+ | `xdg-decoration-unstable-v1` | `WXdgDecorationManager::modeBySurface` 返回 Client / Server；软件后端真实 `SurfaceWrapper::frameGeometry().radius()` 为 0、客户区无圆角 input mask；真实代理的 fullProxy 切换保留圆角开关、标题栏配置与半径通知去重 |
+diff --git a/tests/protocols/wayland-text-input-unstable-v3/README.md b/tests/protocols/wayland-text-input-unstable-v3/README.md
+index a77f65a..e557f4f 100644
+--- a/tests/protocols/wayland-text-input-unstable-v3/README.md
++++ b/tests/protocols/wayland-text-input-unstable-v3/README.md
+@@ -19,7 +19,9 @@
+ | 焦点进入 | 创建 text_input（toplevel 已聚焦） | 收到一次 `enter`；fake IM 收到一次 `activate` | E |
+ | 转发 preedit | fake IM `set_preedit_string("pre",0,3)` + `commit` | 客户端依次收到 `preedit_string("pre")`、`done` | E |
+ | 清空 preedit | fake IM 不发送 `set_preedit_string` 直接 `commit`（fcitx5 清空 preedit 时的行为） | 客户端收到一次空的 `preedit_string` 且文本为空（此前只在非空时转发，导致应用永远保留旧 preedit） | E |
+-| 丢焦点时清 preedit | fake IM 被销毁，focused text-input 因此收到 `leave`（与切窗口时走同一条 `sendLeave()` 路径） | 客户端在 `leave` 之前依次收到空的 `preedit_string` 和 `done`（断言校验完整事件顺序 `epdpdpdl`），组合文本被清除而不是留给客户端自行处理 | E |
++| 没有组合文本时不转发空 preedit | 清空之后 fake IM 再次不带 `set_preedit_string` 直接 `commit`（fcitx5 对每个 `done` 都会这样回应） | 只收到 `done`，没有 `preedit_string`：该事件会替换客户端已选中的文本，用户拖动选择时选区会丢失 | E |
++| 重新 enable 后不清旧 preedit | 组合过程中 `disable` + `commit`、`enable` + `commit`，随后 fake IM 空 `commit` | 只收到 `done`：`enable` 已重置 preedit 状态 | E |
++| 丢焦点时清 preedit | 仍有组合文本时 fake IM 被销毁，focused text-input 因此收到 `leave`（与切窗口时走同一条 `sendLeave()` 路径） | 客户端在 `leave` 之前依次收到空的 `preedit_string` 和 `done`（断言校验完整事件顺序 `epdpddpddpdpdl`），组合文本被清除而不是留给客户端自行处理 | E |
+ | 已 disable 时不发状态更新 | 客户端 `disable` + `commit`，再销毁 fake IM 触发丢焦点 | 只收到 `leave`，不补发 `preedit_string`/`done`：已经 disable 的客户端不应收到活动输入会话之外的状态更新 | E |
+ | **输入法晚于文本框上线** | 没有任何 fake IM 时 `enable` + `commit`，之后才创建 fake IM（登录时首个窗口先 enable、fcitx5 后注册） | fake IM 收到一次 `activate`：该文本框不会再次 enable，合成器必须在输入法上线时补发激活 | E |
+ | **输入法重启** | 文本框仍持有键盘焦点时销毁 fake IM（触发 `leave`），随后重建 fake IM | 新 fake IM 收到一次 `activate`：补发激活必须发生在 `resendKeyboardFocus()` 重新 `enter` 之后，否则重启后输入法失效 | E |
+diff --git a/tests/protocols/wayland-text-input-unstable-v3/wayland-text-input-unstable-v3.c b/tests/protocols/wayland-text-input-unstable-v3/wayland-text-input-unstable-v3.c
+index 8f64887..8a6d11c 100644
+--- a/tests/protocols/wayland-text-input-unstable-v3/wayland-text-input-unstable-v3.c
++++ b/tests/protocols/wayland-text-input-unstable-v3/wayland-text-input-unstable-v3.c
+@@ -418,6 +418,56 @@ int protocol_test_run(const char *socket_name) {
+ 	}
+ 	stage = 4;
+ 
++	/*
++	 * fcitx5 answers every done with an empty commit. With no composing text
++	 * left there is nothing to clear, and a preedit_string would replace the
++	 * selected text of the client: only done may arrive.
++	 */
++	zwp_input_method_v2_commit(im, im_state.done);
++	if (wl_display_roundtrip(im_connection.display) < 0
++	    || wl_display_roundtrip(app.display) < 0)
++		goto failed;
++	if (events.preedit_string != 2 || events.done != 3
++	    || strcmp(events.log, "epdpdd") != 0) {
++		TEST_ERROR("text-input-v3: preedit=%u done=%u log='%s' after an empty commit\n",
++		           events.preedit_string, events.done, events.log);
++		goto failed;
++	}
++
++	/*
++	 * enable resets the preedit state, so composing text of the previous
++	 * session must not cause a clearing preedit in the new one.
++	 */
++	zwp_input_method_v2_set_preedit_string(im, "old", 0, 3);
++	zwp_input_method_v2_commit(im, im_state.done);
++	if (wl_display_roundtrip(im_connection.display) < 0
++	    || wl_display_roundtrip(app.display) < 0)
++		goto failed;
++	zwp_text_input_v3_disable(ti);
++	zwp_text_input_v3_commit(ti);
++	zwp_text_input_v3_enable(ti);
++	zwp_text_input_v3_commit(ti);
++	if (wl_display_roundtrip(app.display) < 0
++	    || wl_display_roundtrip(im_connection.display) < 0)
++		goto failed;
++	zwp_input_method_v2_commit(im, im_state.done);
++	if (wl_display_roundtrip(im_connection.display) < 0
++	    || wl_display_roundtrip(app.display) < 0)
++		goto failed;
++	if (events.preedit_string != 3 || events.done != 5
++	    || strcmp(events.log, "epdpddpdd") != 0) {
++		TEST_ERROR("text-input-v3: preedit=%u done=%u log='%s' after enabling again\n",
++		           events.preedit_string, events.done, events.log);
++		goto failed;
++	}
++
++	/* Composing text that the focus loss below has to clear. */
++	zwp_input_method_v2_set_preedit_string(im, "pre", 0, 3);
++	zwp_input_method_v2_commit(im, im_state.done);
++	if (wl_display_roundtrip(im_connection.display) < 0
++	    || wl_display_roundtrip(app.display) < 0)
++		goto failed;
++
+ 	/*
+ 	 * Destroying the input method leaves the focused text input, which runs
+ 	 * the same sendLeave() path as a keyboard focus move to another window.
+@@ -428,9 +478,9 @@ int protocol_test_run(const char *socket_name) {
+ 	if (wl_display_roundtrip(im_connection.display) < 0
+ 	    || wl_display_roundtrip(app.display) < 0)
+ 		goto failed;
+-	if (events.preedit_string != 3 || events.preedit[0] != '\0'
+-	    || events.done != 3 || events.leave != 1
+-	    || strcmp(events.log, "epdpdpdl") != 0) {
++	if (events.preedit_string != 5 || events.preedit[0] != '\0'
++	    || events.done != 7 || events.leave != 1
++	    || strcmp(events.log, "epdpddpddpdpdl") != 0) {
+ 		TEST_ERROR("text-input-v3: preedit=%u '%s' done=%u leave=%u log='%s'\n",
+ 		           events.preedit_string, events.preedit, events.done,
+ 		           events.leave, events.log);
+@@ -464,7 +514,7 @@ int protocol_test_run(const char *socket_name) {
+ 	if (wl_display_roundtrip(im_connection.display) < 0
+ 	    || wl_display_roundtrip(app.display) < 0)
+ 		goto failed;
+-	if (events.preedit_string != 3 || events.done != 3 || events.leave != 2
++	if (events.preedit_string != 5 || events.done != 7 || events.leave != 2
+ 	    || strcmp(events.log + log_mark, "el") != 0) {
+ 		TEST_ERROR("text-input-v3: preedit=%u done=%u leave=%u log='%s'\n",
+ 		           events.preedit_string, events.done, events.leave, events.log);
+diff --git a/waylib/src/server/protocols/private/wtextinputv3.cpp b/waylib/src/server/protocols/private/wtextinputv3.cpp
+index ab65b29..4a7af24 100644
+--- a/waylib/src/server/protocols/private/wtextinputv3.cpp
++++ b/waylib/src/server/protocols/private/wtextinputv3.cpp
+@@ -102,6 +102,9 @@ public:
+         Q_ASSERT(h);
+     }
+     wlr_text_input_v3 *handle = nullptr;
++    // Whether the client shows composing text, i.e. the last preedit it was
++    // sent is not empty.
++    bool hasPreedit = false;
+ 
+     wl_client *waylandClient() const override
+     {
+@@ -114,8 +117,16 @@ WTextInputV3::WTextInputV3(wlr_text_input_v3 *h, QObject *parent)
+     : WTextInput(*new WTextInputV3Private(h, this), parent)
+ {
+     W_D(WTextInputV3);
+-    listeners()->add(&h->events.enable, this, &WTextInputV3::enabled);
+-    listeners()->add(&h->events.disable, this, &WTextInputV3::disabled);
++    // Both requests end the previous session: enable resets the state of the
++    // preedit_string event as well.
++    listeners()->add(&h->events.enable, this, [this, d] (void *) {
++        d->hasPreedit = false;
++        Q_EMIT enabled();
++    });
++    listeners()->add(&h->events.disable, this, [this, d] (void *) {
++        d->hasPreedit = false;
++        Q_EMIT disabled();
++    });
+     listeners()->add(&h->events.commit, this, &WTextInputV3::committed);
+ }
+ 
+@@ -205,14 +216,16 @@ void WTextInputV3::sendEnter(WSurface *surface)
+ 
+ void WTextInputV3::sendLeave()
+ {
++    W_D(WTextInputV3);
+     if (handle()->focused_surface) {
+         // The client must drop its composing text when it loses focus, but some
+         // clients keep the last preedit rendered when they only receive leave.
+         // fcitx5 clears its own preedit without sending an empty one, so clear
+         // it here explicitly while the client is still listening. Skip it once
+         // the client disabled: that would be a state update outside an active
+-        // input session.
+-        if (handle()->current_enabled) {
++        // input session. Skip it as well when there is nothing to clear, see
++        // handleIMCommitted().
++        if (handle()->current_enabled && d->hasPreedit) {
+             sendPreeditString(QString(), 0, 0);
+             sendDone();
+         }
+@@ -222,6 +235,8 @@ void WTextInputV3::sendLeave()
+ 
+ void WTextInputV3::sendPreeditString(const QString &text, qint32 cursor_begin, qint32 cursor_end)
+ {
++    W_D(WTextInputV3);
++    d->hasPreedit = !text.isEmpty();
+     wlr_text_input_v3_send_preedit_string(handle(), qPrintable(text), cursor_begin, cursor_end);
+ }
+ 
+@@ -242,11 +257,20 @@ void WTextInputV3::sendDone()
+ 
+ void WTextInputV3::handleIMCommitted(WInputMethodV2 *im)
+ {
++    W_D(WTextInputV3);
+     // A commit replaces the whole state, and the initial preedit is empty:
+     // fcitx5 only ever sends a non-empty set_preedit_string, so an empty preedit
+     // here means "clear it". Forwarding only non-empty preedits would leave the
+     // client rendering stale composing text that no later key can remove.
+-    sendPreeditString(im->preeditString(), im->preeditCursorBegin(), im->preeditCursorEnd());
++    //
++    // Without composing text there is nothing to clear, and the event is not
++    // harmless: a preedit_string replaces the selected text of the client.
++    // fcitx5 answers every done with an empty commit, so the client would get
++    // one each time it reports a new cursor rectangle, e.g. while the user
++    // selects text.
++    const QString preedit = im->preeditString();
++    if (!preedit.isEmpty() || d->hasPreedit)
++        sendPreeditString(preedit, im->preeditCursorBegin(), im->preeditCursorEnd());
+     if (!im->commitString().isEmpty()) {
+         sendCommitString(im->commitString());
+     }
+-- 
+2.56.1
+

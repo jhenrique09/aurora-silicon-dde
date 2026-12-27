@@ -5,7 +5,7 @@
 
 Name:           treeland
 Version:        0.12.6
-Release:        4.20261226git%{shortcommit}%{?dist}.aurora10
+Release:        4.20261226git%{shortcommit}%{?dist}.aurora14
 Summary:        Wayland compositor for the Deepin desktop environment
 License:        (Apache-2.0 OR LGPL-3.0-only OR GPL-2.0-only OR GPL-3.0-only) AND MIT AND CC0-1.0
 URL:            https://github.com/Fedora-Remix-DDE/treeland-enhanced
@@ -28,6 +28,14 @@ Patch104:       https://raw.githubusercontent.com/jhenrique09/aurora-silicon-dde
 # 0007 loads the cursor image for the scale of the output that shows it.
 Patch105:       https://raw.githubusercontent.com/jhenrique09/aurora-silicon-dde/refs/heads/main/packages/treeland/aurora-0006-renderer-clear-whole-target-on-full-render-region.patch
 Patch106:       https://raw.githubusercontent.com/jhenrique09/aurora-silicon-dde/refs/heads/main/packages/treeland/aurora-0007-cursor-load-image-for-the-scale-of-its-output.patch
+# aurora-silicon-dde: the dock vanished with a window opacity of 92% or more
+Patch107:       https://raw.githubusercontent.com/jhenrique09/aurora-silicon-dde/refs/heads/main/packages/treeland/aurora-0008-renderer-do-not-let-a-border-without-fill-occlude.patch
+# aurora-silicon-dde: with fcitx5 a selection made with the mouse vanished in
+# Zed, and Shift+Left deleted text
+Patch108:       https://raw.githubusercontent.com/jhenrique09/aurora-silicon-dde/refs/heads/main/packages/treeland/aurora-0009-text-input-v3-only-clear-a-preedit-the-client-shows.patch
+# aurora-silicon-dde: the menu of a maximized Chrome opened on the screen next
+# to it
+Patch109:       https://raw.githubusercontent.com/jhenrique09/aurora-silicon-dde/refs/heads/main/packages/treeland/aurora-0010-popup-keep-a-popup-anchored-at-the-output-edge-on-its-output.patch
 # aurora-silicon-dde: night light on outputs with a color matrix but no gamma
 # LUT. Needs the CTM support of dde-wlroots 0.20.2-16.*.aurora2, which is linked
 # statically; against a dde-wlroots without it this builds but changes nothing.
@@ -51,6 +59,10 @@ Patch301:       https://raw.githubusercontent.com/jhenrique09/aurora-silicon-dde
 # follows the ambient light sensor. Needs Patch201. This is the patch of
 # staging/whitepoint with one hunk moved to apply after Patch301.
 Patch401:       https://raw.githubusercontent.com/jhenrique09/aurora-silicon-dde/refs/heads/main/packages/treeland/aurora-0401-output-transient-white-point.patch
+# aurora-silicon-dde: the lock screen keeps the fingerprint reader listening
+# while an output is lit and leaves the limits to ddm. Needs Patch203 and the
+# messages of ddm .aurora4.
+Patch402:       https://raw.githubusercontent.com/jhenrique09/aurora-silicon-dde/refs/heads/main/packages/treeland/aurora-0103-lockscreen-keep-the-fingerprint-reader-listening.patch
 
 Provides:       bundled(waylib) = 0.6.13
 
@@ -85,7 +97,7 @@ BuildRequires:  cmake(Dtk6Core)
 BuildRequires:  cmake(Dtk6Declarative)
 BuildRequires:  cmake(Dtk6SystemSettings)
 BuildRequires:  cmake(DDM) >= 0.5.0
-BuildRequires:  ddm-devel(fingerprint-unlock)
+BuildRequires:  ddm-devel(fingerprint-unlock) >= 2
 BuildRequires:  pkgconfig(dde-wlroots) >= 0.20.2
 BuildRequires:  dde-wlroots-devel >= 0.20.2-16.20261225git48a2276%{?dist}.aurora3
 BuildRequires:  cmake(TreelandProtocols) >= 0.9.0
@@ -251,6 +263,29 @@ popd
 #   dh_installsystemd --no-start --no-stop-on-upgrade
 
 %changelog
+* Sun Dec 27 2026 aurora-silicon-dde <noreply@invalid> - 0.12.6-4.20261226gitd8e57fe.aurora14
+- Popups: a menu whose button ends at the edge of the screen stays on that
+  screen. The main menu of a maximized Chrome opened on the screen to its
+  right.
+
+* Sun Dec 27 2026 aurora-silicon-dde <noreply@invalid> - 0.12.6-4.20261226gitd8e57fe.aurora13
+- Input method: an empty preedit is only sent to clear composing text that the
+  application shows. With fcitx5 one followed every cursor movement, and in
+  Zed it dropped the selection made with the mouse and let Shift+Left delete
+  text.
+
+* Sun Dec 27 2026 aurora-silicon-dde <noreply@invalid> - 0.12.6-4.20261226gitd8e57fe.aurora12
+- Renderer: a border without a fill no longer hides what is inside it. In the
+  dark theme the dock vanished with a window opacity of 92% or more, because
+  its border became opaque there.
+
+* Sun Dec 27 2026 aurora-silicon-dde <noreply@invalid> - 0.12.6-4.20261226gitd8e57fe.aurora11
+- Lock screen: the fingerprint reader listens for as long as the screen is
+  lit, and again when it is switched on.  It used to stop for good after about
+  five minutes, also with nobody there.
+- Lock screen: the limits are those of ddm and the reader.  A reader that is
+  busy is tried again, and a password that is due has its own hint.
+
 * Sat Dec 26 2026 aurora-silicon-dde <noreply@invalid> - 0.12.6-4.20261226gitd8e57fe.aurora10
 - Night light through the color matrix: the first color request of an output
   object is always committed. An output that left copy mode could keep the
