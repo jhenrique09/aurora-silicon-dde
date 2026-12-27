@@ -12,6 +12,7 @@ places:
 | Fingerprint enrolment | `dde-fprintd-bridge` | A D-Bus system service that runs as root, because fprintd only lets root act for another user. It checks the caller through polkit, talks to the system bus only, and is sandboxed by its systemd unit |
 | Authentication dialogs | `dde-polkit-agent` | Shows the messages of the fingerprint reader. It does not change who is authorized |
 | Trackpad click settings | `aurora-dde-trackpad` | A polkit action that lets the active local user run one helper as root, and a udev rule that runs the same helper to restore the saved level |
+| Installing RPM files | `dde-rpm-installer` | Runs without privileges and reads the files with librpm. It requires `dnf5daemon-server`, the D-Bus service of Fedora that installs packages as root after polkit authorized the caller |
 | Login drop-ins | `aurora-dde-platform` | Commands that systemd runs as root before ddm and Treeland start: hiding the notch, and, in the `vulkan` subpackage, finding the render node of the GPU |
 | The compositor | `treeland`, `dde-wlroots` | Display, colour and input handling of a process every application of the session talks to |
 
