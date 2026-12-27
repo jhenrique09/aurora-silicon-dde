@@ -56,7 +56,7 @@ On the test machine, in the Treeland session:
 | Touch ID | Enrollment in the Control Center, `sudo`, polkit dialogs and the lock screen. The login screen asks for the password only, on purpose: a session that a fingerprint started could not unlock the keyring |
 | Displays | Main screen selector, Identify and readable monitor names in the Control Center |
 | About page | The Control Center shows the name, edition, logo and site of Aurora, from `os-release`, and "Treeland (Wayland)" as the display server |
-| Screen recorder | Works, encoded in software. The fix for the stuttering video is in `.aurora3` and still has to be confirmed in a real recording |
+| Screen recorder | Works, encoded in software. Recordings are smooth since `.aurora3` |
 | System monitor | Sensors page (temperatures, fan speeds, power) and CPU temperature. GPU usage is missing: the kernel driver does not report it for this GPU firmware ([aurora-silicon/linux#8620](https://github.com/aurora-silicon/linux/issues/8620)) |
 | Keyboard | Mission Control key opens the multitasking view; screenshot keys |
 | Vulkan renderer | In use. With the `dde-wlroots` of this repository Treeland finds the GPU by itself; the drop-in for `treeland.service` that named the render node was removed and is not needed anymore. `aurora-dde-platform-vulkan`, which looks the node up at every start, was built and not installed |
@@ -75,11 +75,6 @@ What does not, yet:
   [aurora-silicon/linux#8620](https://github.com/aurora-silicon/linux/issues/8620); the kernel
   changes for it are [#8622](https://github.com/aurora-silicon/linux/pull/8622), which is merged, and
   [#8638](https://github.com/aurora-silicon/linux/pull/8638) and [#8639](https://github.com/aurora-silicon/linux/pull/8639), which are open.
-- **The fix for stuttering recordings is not confirmed yet.** The recorder
-  read each frame out of GPU memory through a CPU mapping that is not cached,
-  which gave about three new frames per second at 2560x1440. Since `.aurora3`
-  it reads the frame back through the GPU. The conversion was tested on the
-  GPU of the test Mac; a real recording was not made yet.
 - **The Force Touch settings were not exercised.** The test Mac has a
   trackpad they do not apply to, so only the hidden page was checked.
 
