@@ -7,7 +7,7 @@
 
 Name:           aurora-dde-platform
 Version:        0.1.0
-Release:        2%{?dist}
+Release:        3%{?dist}
 Summary:        Apple Silicon integration for the Deepin desktop on Aurora
 
 License:        MIT
@@ -27,6 +27,8 @@ Source30:       https://raw.githubusercontent.com/jhenrique09/aurora-silicon-dde
 Source31:       https://raw.githubusercontent.com/jhenrique09/aurora-silicon-dde/refs/heads/main/packages/aurora-dde-platform/dconfig-shortcut-fullscreen-screenshot.json
 Source32:       https://raw.githubusercontent.com/jhenrique09/aurora-silicon-dde/refs/heads/main/packages/aurora-dde-platform/dconfig-shortcut-toggle-multitaskview.json
 Source33:       https://raw.githubusercontent.com/jhenrique09/aurora-silicon-dde/refs/heads/main/packages/aurora-dde-platform/dconfig-power-button.json
+# Default applications
+Source40:       https://raw.githubusercontent.com/jhenrique09/aurora-silicon-dde/refs/heads/main/packages/aurora-dde-platform/dde-mimeapps.list
 
 BuildRequires:  systemd-rpm-macros
 # %%check only
@@ -53,6 +55,9 @@ Recommends:     deepin-desktop-theme-macaron
 Recommends:     deepin-desktop-theme-organic-glass
 Recommends:     deepin-desktop-theme-origin
 Recommends:     deepin-desktop-theme-square
+# Opens RPM files. The default for them, in dde-mimeapps.list, falls back to
+# Discover when it is not installed.
+Recommends:     dde-rpm-installer
 
 %description
 Glue between Aurora Fedora Remix (Apple Silicon) and the Deepin Desktop
@@ -70,6 +75,8 @@ It contains no programs, only configuration:
   the multitasking view.
 * Power defaults: a short press of the power button (the Touch ID sensor)
   suspends instead of opening the shutdown screen.
+
+It also makes dde-rpm-installer the default for RPM files, and recommends it.
 
 It also recommends the global themes of deepin, so that the Personalization
 page of the Control Center has more than one to choose from.
@@ -110,6 +117,8 @@ install -Dpm0644 %{SOURCE31} %{buildroot}%{kb_overrides}/%{kb_subpath}.fullscree
 install -Dpm0644 %{SOURCE32} %{buildroot}%{kb_overrides}/%{kb_subpath}.toggle-multitaskview/50-aurora.json
 install -Dpm0644 %{SOURCE33} %{buildroot}%{pwr_overrides}/50-aurora-power-button.json
 
+install -Dpm0644 %{SOURCE40} %{buildroot}%{_datadir}/applications/dde-mimeapps.list
+
 %check
 for f in %{SOURCE30} %{SOURCE31} %{SOURCE32} %{SOURCE33}; do
     python3 -c 'import json, sys
@@ -119,6 +128,8 @@ assert doc["version"] == "1.0", "version"
 # DTK refuses to load a configuration whose override has an entry without a value.
 assert doc["contents"] and all("value" in item for item in doc["contents"].values()), "value"' "$f"
 done
+# Every line is a group, or a type with desktop files that end in ";".
+test "$(grep -cvE '^(\[Default Applications\]|[a-z-]+/[a-z0-9.+-]+=([A-Za-z0-9._-]+\.desktop;)+)$' %{SOURCE40})" = 0
 sh -n %{SOURCE21}
 # The helper finds nothing in an empty tree, writes no file and still succeeds.
 AURORA_DDE_SYSFS=%{_builddir}/no-sysfs sh %{SOURCE21} %{_builddir}/render-node.env
@@ -157,6 +168,7 @@ fi
 %dir %{dsg_overrides}/org.deepin.dde.daemon
 %dir %{pwr_overrides}
 %{pwr_overrides}/50-aurora-power-button.json
+%{_datadir}/applications/dde-mimeapps.list
 
 %files vulkan
 %license LICENSE
@@ -166,6 +178,9 @@ fi
 %{_libexecdir}/aurora-dde/render-node-env
 
 %changelog
+* Sun Dec 27 2026 aurora-silicon-dde maintainers - 0.1.0-3
+- Open RPM files with dde-rpm-installer, and recommend it
+
 * Sun Dec 27 2026 aurora-silicon-dde maintainers - 0.1.0-2
 - Recommend the global themes of deepin, which has them in its app store
 

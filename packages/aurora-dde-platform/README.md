@@ -65,6 +65,15 @@ Aurora's low-battery brightness default has no counterpart here: DDE lowers
 the brightness by a relative amount in power saving mode instead of setting an
 absolute level.
 
+### Default applications
+
+| Source | Installed as | What it does |
+| --- | --- | --- |
+| `dde-mimeapps.list` | `/usr/share/applications/dde-mimeapps.list` | RPM files open in `dde-rpm-installer`, or in Discover when it is not installed. Without it the first one in alphabetical order opens them, which is the archive manager. |
+
+Only read in a DDE session (`XDG_CURRENT_DESKTOP=DDE`). A choice of the user,
+in `~/.config/mimeapps.list`, wins.
+
 ### How overrides behave
 
 * They change defaults only. A value the user has set keeps winning, and
