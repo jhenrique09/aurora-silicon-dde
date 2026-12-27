@@ -133,6 +133,10 @@ What to check, and where:
    | The lock screen | Yes, or the password |
    | The login screen after a boot | No, the password only |
 
+   The lock screen asks for the password, as macOS does, after five fingers
+   that do not match, after 48 hours without an unlock, and after 156 hours
+   without the password when no fingerprint was used in the last 4.
+
 The fingerprint page needs `dde-fprintd-bridge`, which the Control Center of
 this project recommends and dnf therefore installs with it. Without it the
 page stays hidden: `rpm -q dde-fprintd-bridge`.
