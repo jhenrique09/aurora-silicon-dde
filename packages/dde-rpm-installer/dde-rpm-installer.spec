@@ -1,5 +1,5 @@
 Name:           dde-rpm-installer
-Version:        0.1.0
+Version:        0.1.1
 Release:        1%{?dist}
 Summary:        Install local RPM packages from the Deepin desktop
 
@@ -74,5 +74,8 @@ desktop-file-validate %{buildroot}%{_datadir}/applications/%{name}.desktop
 %{_datadir}/%{name}/translations/%{name}.qm
 
 %changelog
+* Sun Dec 27 2026 aurora-silicon-dde maintainers - 0.1.1-1
+- Internal names only: nothing in the source is called "deb" anymore
+
 * Sun Dec 27 2026 aurora-silicon-dde maintainers - 0.1.0-1
 - Initial package
