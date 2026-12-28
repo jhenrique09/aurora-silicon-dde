@@ -10,7 +10,7 @@ Packaged as `treeland 0.12.6-4.20261226git.aurora15`. Brightness of a panel that
 
 Build the `ddm` and `dde-wlroots` of this project first: the spec needs `ddm-devel(fingerprint-unlock)` and the `.aurora3` dde-wlroots, which is linked statically.
 
-`aurora-0002` and the rounding part of `aurora-0001` are proposed upstream as [linuxdeepin/treeland#1919](https://github.com/linuxdeepin/treeland/pull/1919), `aurora-0301` as [#1920](https://github.com/linuxdeepin/treeland/pull/1920), `aurora-0008` as [#1928](https://github.com/linuxdeepin/treeland/pull/1928), `aurora-0009` as [#1926](https://github.com/linuxdeepin/treeland/pull/1926), `aurora-0010` as [#1927](https://github.com/linuxdeepin/treeland/pull/1927).
+`aurora-0002` and the rounding part of `aurora-0001` are proposed upstream as [linuxdeepin/treeland#1919](https://github.com/linuxdeepin/treeland/pull/1919), `aurora-0301` as [#1920](https://github.com/linuxdeepin/treeland/pull/1920), `aurora-0008` as [#1928](https://github.com/linuxdeepin/treeland/pull/1928), `aurora-0009` as [#1926](https://github.com/linuxdeepin/treeland/pull/1926), `aurora-0010` as [#1927](https://github.com/linuxdeepin/treeland/pull/1927). The crash that `aurora-0011` fixes is reported as [#1929](https://github.com/linuxdeepin/treeland/issues/1929).
 
 ### Patch100: [`aurora-0001-output-apply-backlight-brightness-without-gamma-lut.patch`](aurora-0001-output-apply-backlight-brightness-without-gamma-lut.patch)
 
