@@ -68,7 +68,7 @@ if [ $# -gt 0 ]; then
     done
 else
     first=$(submit ddm)
-    for package in dde-wlroots dde-control-center dde-daemon dde-polkit-agent \
+    for package in dde-wlroots dde-control-center dde-daemon dde-polkit-agent dde-shell dde-tray-loader \
         dde-services deepin-screen-recorder deepin-system-monitor \
         deepin-terminal dde-fprintd-bridge dde-rpm-installer \
         aurora-dde-whitepoint aurora-dde-platform aurora-dde-trackpad \
