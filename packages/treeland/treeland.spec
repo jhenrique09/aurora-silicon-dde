@@ -5,7 +5,7 @@
 
 Name:           treeland
 Version:        0.12.6
-Release:        4.20261226git%{shortcommit}%{?dist}.aurora14
+Release:        4.20261226git%{shortcommit}%{?dist}.aurora15
 Summary:        Wayland compositor for the Deepin desktop environment
 License:        (Apache-2.0 OR LGPL-3.0-only OR GPL-2.0-only OR GPL-3.0-only) AND MIT AND CC0-1.0
 URL:            https://github.com/Fedora-Remix-DDE/treeland-enhanced
@@ -36,6 +36,9 @@ Patch108:       https://raw.githubusercontent.com/jhenrique09/aurora-silicon-dde
 # aurora-silicon-dde: the menu of a maximized Chrome opened on the screen next
 # to it
 Patch109:       https://raw.githubusercontent.com/jhenrique09/aurora-silicon-dde/refs/heads/main/packages/treeland/aurora-0010-popup-keep-a-popup-anchored-at-the-output-edge-on-its-output.patch
+# aurora-silicon-dde: the compositor crashed, and the session with it, when an
+# application updated its cursor right after the pointer had left its window
+Patch110:       https://raw.githubusercontent.com/jhenrique09/aurora-silicon-dde/refs/heads/main/packages/treeland/aurora-0011-cursor-disconnect-a-dropped-surface-item.patch
 # aurora-silicon-dde: night light on outputs with a color matrix but no gamma
 # LUT. Needs the CTM support of dde-wlroots 0.20.2-16.*.aurora2, which is linked
 # statically; against a dde-wlroots without it this builds but changes nothing.
@@ -263,6 +266,11 @@ popd
 #   dh_installsystemd --no-start --no-stop-on-upgrade
 
 %changelog
+* Sun Dec 27 2026 aurora-silicon-dde <noreply@invalid> - 0.12.6-4.20261226gitd8e57fe.aurora15
+- Cursor: fix a crash of the compositor when an application updates its cursor
+  surface right after the compositor stopped showing it, for example because
+  another window appeared under the pointer.
+
 * Sun Dec 27 2026 aurora-silicon-dde <noreply@invalid> - 0.12.6-4.20261226gitd8e57fe.aurora14
 - Popups: a menu whose button ends at the edge of the screen stays on that
   screen. The main menu of a maximized Chrome opened on the screen to its

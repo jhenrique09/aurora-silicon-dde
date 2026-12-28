@@ -1,0 +1,517 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: aurora-silicon-dde <noreply@invalid>
+Date: Sun, 27 Dec 2026 21:44:10 -0300
+Subject: [PATCH] cursor: disconnect a dropped surface item before deleting it
+
+When the compositor stops showing the cursor surface of a client, because
+the pointer left its window or another window appeared under it,
+WQuickCursor resets cursorSurfaceItem and deletes the item later. Until the
+event loop does that, the item keeps following its surface, which is still
+alive. A commit that changes the buffer offset, handled in the same
+iteration of the event loop, then reached the slot that reads the offset
+from cursorSurfaceItem. That is null by then, and the compositor crashed.
+
+The stack, from the innermost frame:
+
+  WSurfaceItemContent::bufferOffset()
+  WQuickCursorPrivate::setSurface(WSurface *)::{lambda}
+  WSurfaceItemContentPrivate::updateSurfaceState()
+  WSurface::commit()
+
+Disconnect the item from the cursor when it is dropped.
+
+The test moves the pointer off a client and handles a commit of its cursor
+surface before the item is deleted. It crashes without the change.
+---
+ tests/protocols/CMakeLists.txt                |   2 +
+ .../CMakeLists.txt                            |   6 +
+ .../pointer-cursor-surface-commit.c           | 261 ++++++++++++++++++
+ .../pointer-cursor-surface-commit.h           |  47 ++++
+ .../pointer-cursor-surface-commit/setup.cpp   | 114 ++++++++
+ waylib/src/server/qtquick/wquickcursor.cpp    |   4 +
+ 6 files changed, 434 insertions(+)
+ create mode 100644 tests/protocols/pointer-cursor-surface-commit/CMakeLists.txt
+ create mode 100644 tests/protocols/pointer-cursor-surface-commit/pointer-cursor-surface-commit.c
+ create mode 100644 tests/protocols/pointer-cursor-surface-commit/pointer-cursor-surface-commit.h
+ create mode 100644 tests/protocols/pointer-cursor-surface-commit/setup.cpp
+
+diff --git a/tests/protocols/CMakeLists.txt b/tests/protocols/CMakeLists.txt
+index 20b7b4f..6447d04 100644
+--- a/tests/protocols/CMakeLists.txt
++++ b/tests/protocols/CMakeLists.txt
+@@ -21,6 +21,8 @@ add_subdirectory(drm)
+ # WaylandServer::setCursorPosition() must reach the focused client the way a
+ # real pointer motion does.
+ add_subdirectory(pointer-injected-motion)
++# A client that commits its cursor surface after the compositor stopped showing it.
++add_subdirectory(pointer-cursor-surface-commit)
+ add_subdirectory(pointer-implicit-grab)
+ add_subdirectory(input-method-unstable-v2)
+ add_subdirectory(virtual-keyboard-unstable-v1)
+diff --git a/tests/protocols/pointer-cursor-surface-commit/CMakeLists.txt b/tests/protocols/pointer-cursor-surface-commit/CMakeLists.txt
+new file mode 100644
+index 0000000..b2e44b8
+--- /dev/null
++++ b/tests/protocols/pointer-cursor-surface-commit/CMakeLists.txt
+@@ -0,0 +1,6 @@
++# SPDX-License-Identifier: Apache-2.0 OR LGPL-3.0-only OR GPL-2.0-only OR GPL-3.0-only
++treeland_add_protocol_test(
++    NAME pointer_cursor_surface_commit
++    SETUP "${CMAKE_CURRENT_SOURCE_DIR}/setup.cpp"
++    CLIENT "${CMAKE_CURRENT_SOURCE_DIR}/pointer-cursor-surface-commit.c"
++)
+diff --git a/tests/protocols/pointer-cursor-surface-commit/pointer-cursor-surface-commit.c b/tests/protocols/pointer-cursor-surface-commit/pointer-cursor-surface-commit.c
+new file mode 100644
+index 0000000..7c9b0ce
+--- /dev/null
++++ b/tests/protocols/pointer-cursor-surface-commit/pointer-cursor-surface-commit.c
+@@ -0,0 +1,261 @@
++/*
++ * Copyright (C) 2026 UnionTech Software Technology Co., Ltd.
++ * SPDX-License-Identifier: Apache-2.0 OR LGPL-3.0-only OR GPL-2.0-only OR GPL-3.0-only
++ *
++ * A client may commit its cursor surface right after the compositor stopped
++ * showing it.
++ *
++ * Coverage level E (end-to-end): a mapped toplevel sets a cursor surface with
++ * the serial of a real wl_pointer.enter. The pointer then leaves the toplevel,
++ * so the compositor shows its own cursor, and a commit that moves the buffer of
++ * the cursor surface is handled before the event loop deletes the item that
++ * displayed it. The compositor used to dereference a null pointer there.
++ */
++
++#include "pointer-cursor-surface-commit.h"
++#include "client-connection.h"
++#include "server-bridge-api.h"
++#include "xdg-toplevel-client.h"
++
++#define PUMP_ROUNDTRIPS 20
++#define SURFACE_SIZE 200
++#define RACES 3
++
++struct pointer_probe {
++	unsigned enter_count;
++	uint32_t enter_serial;
++};
++
++struct cursor_client {
++	struct wl_display *display;
++	struct wl_surface *surface;
++	struct wl_buffer *buffer;
++};
++
++static void pointer_enter(void *data, struct wl_pointer *pointer, uint32_t serial,
++			  struct wl_surface *surface, wl_fixed_t surface_x, wl_fixed_t surface_y)
++{
++	(void)pointer;
++	(void)surface;
++	(void)surface_x;
++	(void)surface_y;
++	struct pointer_probe *probe = data;
++	probe->enter_count++;
++	probe->enter_serial = serial;
++}
++
++static void pointer_leave(void *data, struct wl_pointer *pointer, uint32_t serial,
++			  struct wl_surface *surface)
++{
++	(void)data;
++	(void)pointer;
++	(void)serial;
++	(void)surface;
++}
++
++static void pointer_motion(void *data, struct wl_pointer *pointer, uint32_t time,
++			   wl_fixed_t surface_x, wl_fixed_t surface_y)
++{
++	(void)data;
++	(void)pointer;
++	(void)time;
++	(void)surface_x;
++	(void)surface_y;
++}
++
++static void pointer_button(void *data, struct wl_pointer *pointer, uint32_t serial,
++			   uint32_t time, uint32_t button, uint32_t state)
++{
++	(void)data;
++	(void)pointer;
++	(void)serial;
++	(void)time;
++	(void)button;
++	(void)state;
++}
++
++static void pointer_axis(void *data, struct wl_pointer *pointer, uint32_t time,
++			 uint32_t axis, wl_fixed_t value)
++{
++	(void)data;
++	(void)pointer;
++	(void)time;
++	(void)axis;
++	(void)value;
++}
++
++static void pointer_frame(void *data, struct wl_pointer *pointer)
++{
++	(void)data;
++	(void)pointer;
++}
++
++static void pointer_axis_source(void *data, struct wl_pointer *pointer, uint32_t axis_source)
++{
++	(void)data;
++	(void)pointer;
++	(void)axis_source;
++}
++
++static void pointer_axis_stop(void *data, struct wl_pointer *pointer, uint32_t time, uint32_t axis)
++{
++	(void)data;
++	(void)pointer;
++	(void)time;
++	(void)axis;
++}
++
++static void pointer_axis_discrete(void *data, struct wl_pointer *pointer, uint32_t axis,
++				  int32_t discrete)
++{
++	(void)data;
++	(void)pointer;
++	(void)axis;
++	(void)discrete;
++}
++
++static void pointer_axis_value120(void *data, struct wl_pointer *pointer, uint32_t axis,
++				  int32_t value120)
++{
++	(void)data;
++	(void)pointer;
++	(void)axis;
++	(void)value120;
++}
++
++static void pointer_axis_relative_direction(void *data, struct wl_pointer *pointer,
++					    uint32_t axis, uint32_t direction)
++{
++	(void)data;
++	(void)pointer;
++	(void)axis;
++	(void)direction;
++}
++
++static const struct wl_pointer_listener pointer_listener = {
++	.enter = pointer_enter,
++	.leave = pointer_leave,
++	.motion = pointer_motion,
++	.button = pointer_button,
++	.axis = pointer_axis,
++	.frame = pointer_frame,
++	.axis_source = pointer_axis_source,
++	.axis_stop = pointer_axis_stop,
++	.axis_discrete = pointer_axis_discrete,
++	.axis_value120 = pointer_axis_value120,
++	.axis_relative_direction = pointer_axis_relative_direction,
++};
++
++static int read_state(struct cursor_commit_state *state)
++{
++	return TEST_READ_SERVER(cursor_commit_read_state, state,
++				"cursor-surface-commit: failed to read the compositor state");
++}
++
++/* Called on the compositor thread while this thread waits for it. */
++static void send_commit(void *data)
++{
++	struct cursor_client *client = data;
++	/* The surface has version 1, where attach carries the buffer offset. */
++	wl_surface_attach(client->surface, client->buffer, 3, 5);
++	wl_surface_damage(client->surface, 0, 0, SURFACE_SIZE, SURFACE_SIZE);
++	wl_surface_commit(client->surface);
++	wl_display_flush(client->display);
++}
++
++static int run_race(struct wl_pointer *pointer, struct pointer_probe *probe,
++		    struct cursor_client *client, struct cursor_commit_state *state)
++{
++	const unsigned enters_before = probe->enter_count;
++	if (!invoke_on_server_thread(cursor_commit_warp_inside, state)) {
++		TEST_ERROR("cursor-surface-commit: failed to move the pointer\n");
++		return 1;
++	}
++	for (int i = 0; i < PUMP_ROUNDTRIPS && probe->enter_count == enters_before; ++i) {
++		if (!TEST_CHECK(wl_display_roundtrip(client->display) >= 0))
++			return 1;
++	}
++	if (!TEST_CHECK(probe->enter_count > enters_before))
++		return 1;
++
++	wl_surface_attach(client->surface, client->buffer, 0, 0);
++	wl_surface_damage(client->surface, 0, 0, SURFACE_SIZE, SURFACE_SIZE);
++	wl_surface_commit(client->surface);
++	wl_pointer_set_cursor(pointer, probe->enter_serial, client->surface, 1, 1);
++	for (int i = 0; i < PUMP_ROUNDTRIPS && !state->shows_client_cursor; ++i) {
++		if (!TEST_CHECK(wl_display_roundtrip(client->display) >= 0) || read_state(state))
++			return 1;
++	}
++	if (!TEST_CHECK(state->shows_client_cursor))
++		return 1;
++
++	struct cursor_commit_race race = {
++		.outside_x = state->outside_x,
++		.outside_y = state->outside_y,
++		.send_commit = send_commit,
++		.data = client,
++	};
++	if (!invoke_on_server_thread(cursor_commit_run_race, &race)) {
++		TEST_ERROR("cursor-surface-commit: failed to run the race\n");
++		return 1;
++	}
++	if (!TEST_CHECK(race.had_client_cursor) || !TEST_CHECK(race.left_client_cursor)
++	    || !TEST_CHECK(race.committed))
++		return 1;
++
++	/* The compositor is alive and let go of the surface. */
++	if (!TEST_CHECK(wl_display_roundtrip(client->display) >= 0) || read_state(state))
++		return 1;
++	return TEST_CHECK(!state->shows_client_cursor) ? 0 : 1;
++}
++
++int protocol_test_run(const char *socket_name)
++{
++	struct client_connection conn;
++	if (!client_connect(&conn, socket_name)) {
++		TEST_ERROR("cursor-surface-commit: connect failed\n");
++		return 1;
++	}
++
++	struct client_pointer_seat pointer_seat = { 0 };
++	if (!client_bind_pointer_seat(&conn, wl_seat_interface.version, &pointer_seat)) {
++		TEST_ERROR("cursor-surface-commit: no pointer-capable wl_seat\n");
++		client_disconnect(&conn);
++		return 1;
++	}
++	struct pointer_probe probe = { 0 };
++	wl_pointer_add_listener(pointer_seat.pointer, &pointer_listener, &probe);
++
++	struct xdg_toplevel_client tc;
++	if (!xdg_toplevel_client_create_with_solid_buffer(&conn, &tc, SURFACE_SIZE, SURFACE_SIZE,
++							  0xff00ff00u)) {
++		TEST_ERROR("cursor-surface-commit: failed to map toplevel\n");
++		client_pointer_seat_destroy(&pointer_seat);
++		client_disconnect(&conn);
++		return 1;
++	}
++
++	struct cursor_client client = {
++		.display = conn.display,
++		.surface = wl_compositor_create_surface(tc.compositor),
++		.buffer = tc.buffer,
++	};
++	struct cursor_commit_state state = { 0 };
++	int failed = !TEST_CHECK(client.surface != NULL);
++	for (int i = 0; !failed && i < PUMP_ROUNDTRIPS && !state.valid; ++i) {
++		failed = read_state(&state)
++			 || !TEST_CHECK(wl_display_roundtrip(conn.display) >= 0);
++	}
++	if (!failed)
++		failed = !TEST_CHECK(state.valid);
++
++	for (int i = 0; !failed && i < RACES; ++i)
++		failed = run_race(pointer_seat.pointer, &probe, &client, &state);
++
++	if (client.surface)
++		wl_surface_destroy(client.surface);
++	xdg_toplevel_client_destroy(&tc);
++	client_pointer_seat_destroy(&pointer_seat);
++	client_disconnect(&conn);
++	return failed;
++}
+diff --git a/tests/protocols/pointer-cursor-surface-commit/pointer-cursor-surface-commit.h b/tests/protocols/pointer-cursor-surface-commit/pointer-cursor-surface-commit.h
+new file mode 100644
+index 0000000..bf98bbc
+--- /dev/null
++++ b/tests/protocols/pointer-cursor-surface-commit/pointer-cursor-surface-commit.h
+@@ -0,0 +1,47 @@
++/*
++ * Copyright (C) 2026 UnionTech Software Technology Co., Ltd.
++ * SPDX-License-Identifier: Apache-2.0 OR LGPL-3.0-only OR GPL-2.0-only OR GPL-3.0-only
++ */
++#ifndef POINTER_CURSOR_SURFACE_COMMIT_TEST_H
++#define POINTER_CURSOR_SURFACE_COMMIT_TEST_H
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++/* State of the compositor, read on its thread. */
++struct cursor_commit_state {
++	int valid; /* a mapped XdgToplevel was found */
++	int x; /* the middle of its surface */
++	int y;
++	int outside_x; /* a point of the output without a surface */
++	int outside_y;
++	int shows_client_cursor; /* the cursor item displays the client's surface */
++};
++
++/*
++ * One pass of the race. The compositor thread moves the pointer off the
++ * surface, calls send_commit() and dispatches the client's requests before it
++ * returns to its event loop. The client thread is blocked meanwhile, so
++ * send_commit() can use the client's connection.
++ */
++struct cursor_commit_race {
++	int outside_x;
++	int outside_y;
++	void (*send_commit)(void *data);
++	void *data;
++	int had_client_cursor; /* the item displayed the surface before the move */
++	int left_client_cursor; /* the move made the compositor show its own cursor */
++	int committed; /* the commit reached the surface before the item was deleted */
++};
++
++/* Defined in setup.cpp, for invoke_on_server_thread(). */
++void cursor_commit_read_state(void *data);
++void cursor_commit_warp_inside(void *data);
++void cursor_commit_run_race(void *data);
++
++#ifdef __cplusplus
++}
++#endif
++
++#endif /* POINTER_CURSOR_SURFACE_COMMIT_TEST_H */
+diff --git a/tests/protocols/pointer-cursor-surface-commit/setup.cpp b/tests/protocols/pointer-cursor-surface-commit/setup.cpp
+new file mode 100644
+index 0000000..eb7e873
+--- /dev/null
++++ b/tests/protocols/pointer-cursor-surface-commit/setup.cpp
+@@ -0,0 +1,114 @@
++// Copyright (C) 2026 UnionTech Software Technology Co., Ltd.
++// SPDX-License-Identifier: Apache-2.0 OR LGPL-3.0-only OR GPL-2.0-only OR GPL-3.0-only
++#include "pointer-cursor-surface-commit.h"
++#include "server-bridge.h"
++#include "core/rootsurfacecontainer.h"
++#include "core/shellhandler.h"
++#include "core/waylandserver.h"
++#include "output/output.h"
++#include "surface/surfacewrapper.h"
++
++#include <wbackend.h>
++#include <wcursor.h>
++#include <wglobal.h>
++#include <woutputitem.h>
++#include <wquickcursor.h>
++#include <wseat.h>
++#include <wsurface.h>
++#include <wsurfaceitem.h>
++
++#include <wlr_all.h>
++
++#include <QPointF>
++#include <QPointer>
++#include <QtMath>
++
++WAYLIB_SERVER_USE_NAMESPACE
++
++namespace {
++QPointer<SurfaceWrapper> g_wrapper;
++
++constexpr int OutsideDistance = 300;
++
++// The item that displays the surface a client set as its cursor.
++WSurfaceItemContent *clientCursorItem()
++{
++    const auto outputs = WaylandServer::instance()->rootSurfaceContainer()->outputs();
++    for (auto *output : outputs) {
++        const auto items = output->outputItem()->cursorItems();
++        for (QQuickItem *item : items) {
++            if (!qobject_cast<WQuickCursor *>(item))
++                continue;
++            auto *content = item->findChild<WSurfaceItemContent *>();
++            if (content && content->surface())
++                return content;
++        }
++    }
++    return nullptr;
++}
++}
++
++void protocol_test_setup(WaylandServer *server)
++{
++    add_headless_output(server->backend(), false);
++    attach_test_pointer_device(server);
++
++    QObject::connect(server->shellHandler(),
++                     &ShellHandler::surfaceWrapperAdded,
++                     server,
++                     [](SurfaceWrapper *wrapper) {
++                         if (wrapper->type() == SurfaceWrapper::Type::XdgToplevel)
++                             g_wrapper = wrapper;
++                     });
++}
++
++void cursor_commit_read_state(void *data)
++{
++    auto *state = static_cast<struct cursor_commit_state *>(data);
++    auto *item = g_wrapper ? g_wrapper->surfaceItem() : nullptr;
++    if (!item || item->width() <= 0 || item->height() <= 0)
++        return;
++
++    const QPointF center = item->mapToScene(QPointF(item->width() / 2.0, item->height() / 2.0));
++    const int distance = qCeil(item->width() / 2.0) + OutsideDistance;
++    state->valid = 1;
++    state->x = qRound(center.x());
++    state->y = qRound(center.y());
++    state->outside_x = state->x + (center.x() + distance < 1920 - 10 ? distance : -distance);
++    state->outside_y = state->y;
++    state->shows_client_cursor = clientCursorItem() ? 1 : 0;
++}
++
++void cursor_commit_warp_inside(void *data)
++{
++    auto *state = static_cast<struct cursor_commit_state *>(data);
++    WaylandServer::instance()->setCursorPosition(QPointF(state->x, state->y));
++}
++
++void cursor_commit_run_race(void *data)
++{
++    auto *race = static_cast<struct cursor_commit_race *>(data);
++    auto *server = WaylandServer::instance();
++    WSeat *seat = server->seat();
++    WCursor *cursor = server->rootSurfaceContainer()->cursor();
++
++    QPointer<WSurface> surface = seat->requestedCursorSurface();
++    race->had_client_cursor = surface && clientCursorItem();
++    if (!race->had_client_cursor)
++        return;
++    const QPoint offset = surface->bufferOffset();
++
++    // The compositor shows its own cursor from here on. The item that displayed
++    // the client's surface is only deleted once the event loop runs again.
++    server->setCursorPosition(QPointF(race->outside_x, race->outside_y));
++    race->left_client_cursor = !WGlobal::isClientResourceCursor(cursor->cursor());
++
++    // The client has not heard about it yet and updates its cursor. Its commit
++    // is handled in the same iteration of the event loop, like the requests of
++    // another client that wait on the socket when input arrives.
++    race->send_commit(race->data);
++    wl_event_loop *loop = wl_display_get_event_loop(seat->handle()->display);
++    for (int i = 0; i < 20 && surface && surface->bufferOffset() == offset; ++i)
++        wl_event_loop_dispatch(loop, 100);
++    race->committed = surface && surface->bufferOffset() != offset;
++}
+diff --git a/waylib/src/server/qtquick/wquickcursor.cpp b/waylib/src/server/qtquick/wquickcursor.cpp
+index 42f8030..b1d1c49 100644
+--- a/waylib/src/server/qtquick/wquickcursor.cpp
++++ b/waylib/src/server/qtquick/wquickcursor.cpp
+@@ -252,6 +252,10 @@ void WQuickCursorPrivate::setSurface(WSurface *surface)
+             textureProvider->setProxy(nullptr);
+         if (cursorSurfaceItem) {
+             leaveOutput(output);
++            // The item stays connected to its surface until the event loop
++            // deletes it. A commit handled before that must not get here: the
++            // slots use cursorSurfaceItem, which is null or another item then.
++            QObject::disconnect(cursorSurfaceItem, nullptr, q, nullptr);
+             cursorSurfaceItem->deleteLater();
+             cursorSurfaceItem = nullptr;
+         }

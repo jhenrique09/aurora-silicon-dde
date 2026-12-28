@@ -6,7 +6,7 @@ and how to build them.
 
 ## Aurora Silicon DDE changes
 
-Packaged as `treeland 0.12.6-4.20261226git.aurora14`. Brightness of a panel that has a backlight and no gamma LUT, with a perceptual curve; corner radius of popups shown again; the Info key; lines around a software cursor; the dock that vanished with a high window opacity; selections lost in Zed while fcitx5 runs; menus that opened on the screen next to a maximized window; night light through the color matrix of the CRTC; fingerprint on the lock screen; a mode list that changes in a running session; a transient white point.
+Packaged as `treeland 0.12.6-4.20261226git.aurora15`. Brightness of a panel that has a backlight and no gamma LUT, with a perceptual curve; corner radius of popups shown again; the Info key; lines around a software cursor; the dock that vanished with a high window opacity; selections lost in Zed while fcitx5 runs; menus that opened on the screen next to a maximized window; a crash when an application updates a cursor that is no longer shown; night light through the color matrix of the CRTC; fingerprint on the lock screen; a mode list that changes in a running session; a transient white point.
 
 Build the `ddm` and `dde-wlroots` of this project first: the spec needs `ddm-devel(fingerprint-unlock)` and the `.aurora3` dde-wlroots, which is linked statically.
 
@@ -115,6 +115,18 @@ point. For an anchor on the right or bottom side, that point is the
 exclusive edge of the anchor rect. When the rect ends where the output ends,
 as the buttons at the end of the toolbar of a maximized window do, the point
 is the first pixel of the next output, and the popup was moved there.
+
+### Patch110: [`aurora-0011-cursor-disconnect-a-dropped-surface-item.patch`](aurora-0011-cursor-disconnect-a-dropped-surface-item.patch)
+
+**cursor: disconnect a dropped surface item before deleting it**
+
+When the compositor stops showing the cursor surface of a client, because
+the pointer left its window or another window appeared under it,
+WQuickCursor resets cursorSurfaceItem and deletes the item later. Until the
+event loop does that, the item keeps following its surface, which is still
+alive. A commit that changes the buffer offset, handled in the same
+iteration of the event loop, then reached the slot that reads the offset
+from cursorSurfaceItem. That is null by then, and the compositor crashed.
 
 ### Patch201: [`aurora-0201-output-apply-color-temperature-through-color-matrix.patch`](aurora-0201-output-apply-color-temperature-through-color-matrix.patch)
 
