@@ -6,7 +6,7 @@ and how to build them.
 
 ## Aurora Silicon DDE changes
 
-Packaged as `dde-wlroots 0.20.2-16.20261225git.aurora4`. Color matrix (CTM) of the CRTC for matrix color transforms, the Vulkan renderer on hardware where the display device has no render node, and mode lists that change while an output stays connected. `aurora-0001`, `aurora-0003` and `aurora-0004` are backports of wlroots commits that are not in a release yet. `aurora-0005` and `aurora-0006` are proposed as [Fedora-Remix-DDE/dde-wlroots-enhanced#1](https://github.com/Fedora-Remix-DDE/dde-wlroots-enhanced/pull/1) and [linuxdeepin/dde-wlroots#14](https://github.com/linuxdeepin/dde-wlroots/pull/14).
+Packaged as `dde-wlroots 0.20.2-16.20261225git.aurora5`. Color matrix (CTM) of the CRTC for matrix color transforms, the Vulkan renderer on hardware where the display device has no render node, mode lists that change while an output stays connected, and captures that read the frame without the cursor when they did not ask for it. `aurora-0001`, `aurora-0003` and `aurora-0004` are backports of wlroots commits that are not in a release yet. `aurora-0005` and `aurora-0006` are proposed as [Fedora-Remix-DDE/dde-wlroots-enhanced#1](https://github.com/Fedora-Remix-DDE/dde-wlroots-enhanced/pull/1) and [linuxdeepin/dde-wlroots#14](https://github.com/linuxdeepin/dde-wlroots/pull/14). `aurora-0007` has not been sent upstream yet; the `treeland` of this project needs it.
 
 ### Patch100: [`aurora-0001-backend-drm-skip-legacy-gamma-on-crtcs-without-it.patch`](aurora-0001-backend-drm-skip-legacy-gamma-on-crtcs-without-it.patch)
 
@@ -63,3 +63,11 @@ disconnected. The mode list of a connector that stays connected was read
 once, when the output was created, and a hotplug event that announces a new
 one had no effect: wlr_output.modes kept the old modes and the compositor
 was not told anything.
+
+### Patch106: [`aurora-0007-output-let-captures-without-cursors-read-a-frame-without-cursor.patch`](aurora-0007-output-let-captures-without-cursors-read-a-frame-without-cursor.patch)
+
+**output: let captures without cursors read a frame without cursor**
+
+On an output that has no plane for the cursor the compositor paints the cursor
+into the primary buffer. Screen captures copy that buffer, so the cursor was in
+every capture, no matter whether the client had asked for it.

@@ -5,7 +5,7 @@
 
 Name:           treeland
 Version:        0.12.6
-Release:        4.20261226git%{shortcommit}%{?dist}.aurora19
+Release:        4.20261226git%{shortcommit}%{?dist}.aurora20
 Summary:        Wayland compositor for the Deepin desktop environment
 License:        (Apache-2.0 OR LGPL-3.0-only OR GPL-2.0-only OR GPL-3.0-only) AND MIT AND CC0-1.0
 URL:            https://github.com/Fedora-Remix-DDE/treeland-enhanced
@@ -48,6 +48,10 @@ Patch112:       https://raw.githubusercontent.com/jhenrique09/aurora-silicon-dde
 # aurora-silicon-dde: the login and lock screens showed the logo of Deepin and
 # "45 fedora" on a remix with a name and a logo of its own. Needs Patch112.
 Patch113:       https://raw.githubusercontent.com/jhenrique09/aurora-silicon-dde/refs/heads/main/packages/treeland/aurora-0014-lockscreen-show-the-name-and-logo-of-a-fedora-remix.patch
+# aurora-silicon-dde: screenshots and recordings contained the cursor on outputs
+# without a cursor plane. Needs dde-wlroots 0.20.2-16.*.aurora5, which is linked
+# statically; it does not build against an older one.
+Patch114:       https://raw.githubusercontent.com/jhenrique09/aurora-silicon-dde/refs/heads/main/packages/treeland/aurora-0015-output-keep-the-cursor-out-of-captures-that-did-not-ask-for-it.patch
 # aurora-silicon-dde: night light on outputs with a color matrix but no gamma
 # LUT. Needs the CTM support of dde-wlroots 0.20.2-16.*.aurora2, which is linked
 # statically; against a dde-wlroots without it this builds but changes nothing.
@@ -111,7 +115,7 @@ BuildRequires:  cmake(Dtk6SystemSettings)
 BuildRequires:  cmake(DDM) >= 0.5.0
 BuildRequires:  ddm-devel(fingerprint-unlock) >= 2
 BuildRequires:  pkgconfig(dde-wlroots) >= 0.20.2
-BuildRequires:  dde-wlroots-devel >= 0.20.2-16.20261225git48a2276%{?dist}.aurora4
+BuildRequires:  dde-wlroots-devel >= 0.20.2-16.20261225git48a2276%{?dist}.aurora5
 BuildRequires:  cmake(TreelandProtocols) >= 0.9.0
 BuildRequires:  pkgconfig(libseat) >= 0.2.0
 BuildRequires:  pkgconfig(libudev)
@@ -275,6 +279,11 @@ popd
 #   dh_installsystemd --no-start --no-stop-on-upgrade
 
 %changelog
+* Tue Dec 29 2026 aurora-silicon-dde <noreply@invalid> - 0.12.6-4.20261226gitd8e57fe.aurora20
+- Screenshots and recordings that do not ask for the cursor no longer contain it
+  on outputs without a cursor plane. Build against dde-wlroots
+  0.20.2-16.aurora5.
+
 * Tue Dec 29 2026 aurora-silicon-dde <noreply@invalid> - 0.12.6-4.20261226gitd8e57fe.aurora19
 - Login and lock screens: show the name, version and logo that a remix of Fedora
   has in os-release instead of the logo of Deepin and "45 fedora".

@@ -6,11 +6,11 @@ and how to build them.
 
 ## Aurora Silicon DDE changes
 
-Packaged as `treeland 0.12.6-4.20261226git.aurora19`. Brightness of a panel that has a backlight and no gamma LUT, with a perceptual curve; corner radius of popups shown again; the Info key; lines around a software cursor; the dock that vanished with a high window opacity; selections lost in Zed while fcitx5 runs; menus that opened on the screen next to a maximized window; a crash when an application updates a cursor that is no longer shown; night light through the color matrix of the CRTC; fingerprint on the lock screen; a mode list that changes in a running session; a transient white point; the version centered next to the logo of the login and lock screens, and the name and logo of a remix of Fedora there.
+Packaged as `treeland 0.12.6-4.20261226git.aurora20`. Brightness of a panel that has a backlight and no gamma LUT, with a perceptual curve; corner radius of popups shown again; the Info key; lines around a software cursor; the dock that vanished with a high window opacity; selections lost in Zed while fcitx5 runs; menus that opened on the screen next to a maximized window; a crash when an application updates a cursor that is no longer shown; night light through the color matrix of the CRTC; fingerprint on the lock screen; a mode list that changes in a running session; a transient white point; the version centered next to the logo of the login and lock screens, and the name and logo of a remix of Fedora there; no cursor in screenshots and recordings that did not ask for it.
 
-Build the `ddm` and `dde-wlroots` of this project first: the spec needs `ddm-devel(fingerprint-unlock)` and the `.aurora3` dde-wlroots, which is linked statically.
+Build the `ddm` and `dde-wlroots` of this project first: the spec needs `ddm-devel(fingerprint-unlock)` and the `.aurora5` dde-wlroots, which is linked statically.
 
-`aurora-0002` and the rounding part of `aurora-0001` are proposed upstream as [linuxdeepin/treeland#1919](https://github.com/linuxdeepin/treeland/pull/1919), `aurora-0301` as [#1920](https://github.com/linuxdeepin/treeland/pull/1920), `aurora-0008` as [#1928](https://github.com/linuxdeepin/treeland/pull/1928), `aurora-0009` as [#1926](https://github.com/linuxdeepin/treeland/pull/1926), `aurora-0010` as [#1927](https://github.com/linuxdeepin/treeland/pull/1927). `aurora-0011` as [#1930](https://github.com/linuxdeepin/treeland/pull/1930), for the crash reported in [#1929](https://github.com/linuxdeepin/treeland/issues/1929). `aurora-0012`, `aurora-0013` and `aurora-0014` have not been sent upstream yet.
+`aurora-0002` and the rounding part of `aurora-0001` are proposed upstream as [linuxdeepin/treeland#1919](https://github.com/linuxdeepin/treeland/pull/1919), `aurora-0301` as [#1920](https://github.com/linuxdeepin/treeland/pull/1920), `aurora-0008` as [#1928](https://github.com/linuxdeepin/treeland/pull/1928), `aurora-0009` as [#1926](https://github.com/linuxdeepin/treeland/pull/1926), `aurora-0010` as [#1927](https://github.com/linuxdeepin/treeland/pull/1927). `aurora-0011` as [#1930](https://github.com/linuxdeepin/treeland/pull/1930), for the crash reported in [#1929](https://github.com/linuxdeepin/treeland/issues/1929). `aurora-0012` to `aurora-0015` have not been sent upstream yet.
 
 ### Patch100: [`aurora-0001-output-apply-backlight-brightness-without-gamma-lut.patch`](aurora-0001-output-apply-backlight-brightness-without-gamma-lut.patch)
 
@@ -154,6 +154,15 @@ the logo.
 On Fedora the corner of the login and lock screens shows the logo of Deepin
 and "45 fedora". A remix that carries this desktop has a name and a logo of
 its own in os-release(5), and neither reaches these screens.
+
+### Patch114: [`aurora-0015-output-keep-the-cursor-out-of-captures-that-did-not-ask-for-it.patch`](aurora-0015-output-keep-the-cursor-out-of-captures-that-did-not-ask-for-it.patch)
+
+**output: keep the cursor out of captures that did not ask for it**
+
+An output without a plane for the cursor gets a frame with the cursor painted
+into it. Screen captures copy this frame, so every screenshot and recording
+contained the cursor. The screenshot tool showed it as a second pointer that
+did not move, below the real one.
 
 ### Patch201: [`aurora-0201-output-apply-color-temperature-through-color-matrix.patch`](aurora-0201-output-apply-color-temperature-through-color-matrix.patch)
 

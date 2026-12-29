@@ -4,7 +4,7 @@
 
 Name:           dde-wlroots
 Version:        0.20.2
-Release:        16.20261225git%{shortcommit}%{?dist}.aurora4
+Release:        16.20261225git%{shortcommit}%{?dist}.aurora5
 Summary:        Static wlroots build for Treeland and Waylib
 License:        MIT AND (Apache-2.0 OR LGPL-3.0-only OR GPL-2.0-only OR GPL-3.0-only)
 URL:            https://github.com/Fedora-Remix-DDE/dde-wlroots-enhanced
@@ -25,6 +25,10 @@ Patch103:       https://raw.githubusercontent.com/jhenrique09/aurora-silicon-dde
 # like the one of the internal panel when the notch is hidden or shown.
 Patch104:       https://raw.githubusercontent.com/jhenrique09/aurora-silicon-dde/refs/heads/main/packages/dde-wlroots/aurora-0005-output-management-v1-follow-a-mode-list-that-shrinks.patch
 Patch105:       https://raw.githubusercontent.com/jhenrique09/aurora-silicon-dde/refs/heads/main/packages/dde-wlroots/aurora-0006-backend-drm-pick-up-mode-list-changes-of-connected-outputs.patch
+# aurora-silicon-dde: on an output without a cursor plane the cursor was in every
+# screen capture, also in those that had not asked for it. Treeland hands the
+# frame without the cursor over with wlr_output_set_cursorless_buffer().
+Patch106:       https://raw.githubusercontent.com/jhenrique09/aurora-silicon-dde/refs/heads/main/packages/dde-wlroots/aurora-0007-output-let-captures-without-cursors-read-a-frame-without-cursor.patch
 
 BuildRequires:  cmake
 BuildRequires:  gcc
@@ -109,6 +113,12 @@ sh test/run-mode-tests.sh %{_vpath_builddir} %{optflags} %{?build_ldflags}
 %{_libdir}/pkgconfig/dde-wlroots.pc
 
 %changelog
+* Tue Dec 29 2026 aurora-silicon-dde <noreply@invalid> - 0.20.2-16.20261225git48a2276.aurora5
+- Screen captures that do not ask for the cursor read the frame without it, if
+  the compositor provides one with the new wlr_output_set_cursorless_buffer().
+- Capture sessions with and without cursors on one output do not affect each
+  other anymore.
+
 * Tue Dec 29 2026 aurora-silicon-dde <noreply@invalid> - 0.20.2-16.20261225git48a2276.aurora4
 - Report every change of a mode list, keep the modes the compositor added,
   and ignore set_mode for a mode that was retired.

@@ -1,0 +1,228 @@
+From: aurora-silicon-dde <noreply@invalid>
+Subject: [PATCH] output: let captures without cursors read a frame without cursor
+
+On an output that has no plane for the cursor the compositor paints the cursor
+into the primary buffer. Screen captures copy that buffer, so the cursor was in
+every capture, no matter whether the client had asked for it.
+
+A compositor that draws the frame first and the cursor on top of it still has
+the frame without the cursor. Add wlr_output_set_cursorless_buffer(), which
+takes this buffer for the next commit, and let ext-image-copy-capture-v1 and
+wlr-screencopy-unstable-v1 copy it if the client did not ask for cursors.
+
+All capture sessions of an output share one source, and only the first session
+decided whether cursors are painted. Remember the option per session: sessions
+with and without cursors can now run next to each other, and the lock on
+software cursors is also taken if a later session is the first with cursors.
+
+---
+diff --git a/include/types/wlr_output.h b/include/types/wlr_output.h
+index fdbffaf..e86e2b7 100644
+--- a/include/types/wlr_output.h
++++ b/include/types/wlr_output.h
+@@ -25,6 +25,12 @@ bool output_cursor_set_texture(struct wlr_output_cursor *cursor,
+ bool output_cursor_refresh_color_transform(struct wlr_output_cursor *cursor,
+ 	const struct wlr_output_image_description *img_desc);
+ 
++/**
++ * Get the buffer a screen capture has to read for a commit which has a buffer.
++ */
++struct wlr_buffer *output_get_capture_buffer(struct wlr_output *output,
++	const struct wlr_output_state *state, bool with_cursors);
++
+ void output_defer_present(struct wlr_output *output, struct wlr_output_event_present event);
+ 
+ bool output_prepare_commit(struct wlr_output *output, const struct wlr_output_state *state);
+diff --git a/include/wlr/types/wlr_ext_image_copy_capture_v1.h b/include/wlr/types/wlr_ext_image_copy_capture_v1.h
+index 88df3f2..25e8c4d 100644
+--- a/include/wlr/types/wlr_ext_image_copy_capture_v1.h
++++ b/include/wlr/types/wlr_ext_image_copy_capture_v1.h
+@@ -49,6 +49,7 @@ struct wlr_ext_image_copy_capture_session_v1 {
+ 
+ 		pixman_region32_t damage;
+ 		uint64_t resume_generation;
++		bool paint_cursors;
+ 	} WLR_PRIVATE;
+ };
+ 
+diff --git a/include/wlr/types/wlr_output.h b/include/wlr/types/wlr_output.h
+index cd0ae74..4b0d0a9 100644
+--- a/include/wlr/types/wlr_output.h
++++ b/include/wlr/types/wlr_output.h
+@@ -275,6 +275,7 @@ struct wlr_output {
+ 		struct wlr_output_image_description image_description_value;
+ 		struct wlr_color_transform *color_transform;
+ 		struct wlr_color_primaries default_primaries_value;
++		struct wlr_buffer *cursorless_buffer; // may be NULL
+ 	} WLR_PRIVATE;
+ };
+ 
+@@ -433,6 +434,20 @@ void wlr_output_lock_attach_render(struct wlr_output *output, bool lock);
+  * a lock.
+  */
+ void wlr_output_lock_software_cursors(struct wlr_output *output, bool lock);
++/**
++ * Provide the image of the next commit without the cursor.
++ *
++ * A compositor which paints the cursor into the primary buffer, because no
++ * plane can show it, can still have the same image without the cursor at hand.
++ * Screen captures whose client did not ask for the cursor read this buffer
++ * instead of the committed one. It is ignored if its size differs from the
++ * committed buffer.
++ *
++ * The buffer is locked until it is replaced. Compositors should set it right
++ * before the commit it belongs to and reset it with NULL afterwards.
++ */
++void wlr_output_set_cursorless_buffer(struct wlr_output *output,
++	struct wlr_buffer *buffer);
+ /**
+  * Render software cursors. The damage is in buffer-local coordinate space.
+  *
+diff --git a/types/ext_image_capture_source_v1/output.c b/types/ext_image_capture_source_v1/output.c
+index 5c167f1..fbf8385 100644
+--- a/types/ext_image_capture_source_v1/output.c
++++ b/types/ext_image_capture_source_v1/output.c
+@@ -9,6 +9,7 @@
+ #include <wlr/types/wlr_output.h>
+ #include <wlr/util/addon.h>
+ #include "ext-image-capture-source-v1-protocol.h"
++#include "types/wlr_output.h"
+ #include "util/global.h"
+ 
+ #define OUTPUT_IMAGE_SOURCE_MANAGER_V1_VERSION 1
+@@ -42,6 +43,7 @@ struct wlr_ext_output_image_capture_source_v1 {
+ struct wlr_ext_output_image_capture_source_v1_frame_event {
+ 	struct wlr_ext_image_capture_source_v1_frame_event base;
+ 	struct wlr_buffer *buffer;
++	struct wlr_buffer *cursorless_buffer;
+ 	struct timespec when;
+ };
+ 
+@@ -49,14 +51,16 @@ static void output_source_start(struct wlr_ext_image_capture_source_v1 *base,
+ 		bool with_cursors) {
+ 	struct wlr_ext_output_image_capture_source_v1 *source = wl_container_of(base, source, base);
+ 	source->num_started++;
+-	if (source->num_started > 1) {
+-		return;
++	if (source->num_started == 1) {
++		wlr_output_lock_attach_render(source->output, true);
+ 	}
+-	wlr_output_lock_attach_render(source->output, true);
+-	if (with_cursors) {
++	// All sessions of an output share this source. Whichever session asks for
++	// cursors first takes the lock, the last one to stop releases it. Sessions
++	// without cursors are not affected, see output_source_copy_frame().
++	if (with_cursors && !source->software_cursors_locked) {
+ 		wlr_output_lock_software_cursors(source->output, true);
++		source->software_cursors_locked = true;
+ 	}
+-	source->software_cursors_locked = with_cursors;
+ }
+ 
+ static void output_source_stop(struct wlr_ext_image_capture_source_v1 *base) {
+@@ -69,6 +73,7 @@ static void output_source_stop(struct wlr_ext_image_capture_source_v1 *base) {
+ 	wlr_output_lock_attach_render(source->output, false);
+ 	if (source->software_cursors_locked) {
+ 		wlr_output_lock_software_cursors(source->output, false);
++		source->software_cursors_locked = false;
+ 	}
+ }
+ 
+@@ -87,8 +92,10 @@ static void output_source_copy_frame(struct wlr_ext_image_capture_source_v1 *bas
+ 	struct wlr_ext_output_image_capture_source_v1_frame_event *event =
+ 		wl_container_of(base_event, event, base);
+ 
++	struct wlr_buffer *buffer = frame->session->paint_cursors ?
++		event->buffer : event->cursorless_buffer;
+ 	if (wlr_ext_image_copy_capture_frame_v1_copy_buffer(frame,
+-			event->buffer, source->output->renderer)) {
++			buffer, source->output->renderer)) {
+ 		wlr_ext_image_copy_capture_frame_v1_ready(frame,
+ 			source->output->transform, &event->when);
+ 	}
+@@ -152,6 +159,8 @@ static void source_handle_output_commit(struct wl_listener *listener,
+ 				.damage = damage,
+ 			},
+ 			.buffer = buffer,
++			.cursorless_buffer = output_get_capture_buffer(source->output,
++				event->state, false),
+ 			.when = event->when, // TODO: predict next presentation time instead
+ 		};
+ 		wl_signal_emit_mutable(&source->base.events.frame, &frame_event);
+diff --git a/types/output/output.c b/types/output/output.c
+index f89c7ba..dd771d7 100644
+--- a/types/output/output.c
++++ b/types/output/output.c
+@@ -421,6 +421,7 @@ void wlr_output_finish(struct wlr_output *output) {
+ 
+ 	wlr_swapchain_destroy(output->cursor_swapchain);
+ 	wlr_buffer_unlock(output->cursor_front_buffer);
++	wlr_buffer_unlock(output->cursorless_buffer);
+ 	wlr_color_transform_unref(output->color_transform);
+ 
+ 	wlr_swapchain_destroy(output->swapchain);
+@@ -790,6 +791,26 @@ void output_send_commit_event(struct wlr_output *output, const struct wlr_output
+ 	wl_signal_emit_mutable(&output->events.commit, &event);
+ }
+ 
++void wlr_output_set_cursorless_buffer(struct wlr_output *output,
++		struct wlr_buffer *buffer) {
++	if (buffer != NULL) {
++		wlr_buffer_lock(buffer);
++	}
++	wlr_buffer_unlock(output->cursorless_buffer);
++	output->cursorless_buffer = buffer;
++}
++
++struct wlr_buffer *output_get_capture_buffer(struct wlr_output *output,
++		const struct wlr_output_state *state, bool with_cursors) {
++	struct wlr_buffer *buffer = output->cursorless_buffer;
++	if (with_cursors || buffer == NULL ||
++			buffer->width != state->buffer->width ||
++			buffer->height != state->buffer->height) {
++		return state->buffer;
++	}
++	return buffer;
++}
++
+ bool wlr_output_commit_state(struct wlr_output *output,
+ 		const struct wlr_output_state *state) {
+ 	uint32_t unchanged = output_compare_state(output, state);
+diff --git a/types/wlr_ext_image_copy_capture_v1.c b/types/wlr_ext_image_copy_capture_v1.c
+index 21c5838..e841665 100644
+--- a/types/wlr_ext_image_copy_capture_v1.c
++++ b/types/wlr_ext_image_copy_capture_v1.c
+@@ -488,8 +488,10 @@ static void session_create(struct wl_resource *parent_resource, uint32_t new_id,
+ 		return;
+ 	}
+ 
++	session->paint_cursors =
++		options & EXT_IMAGE_COPY_CAPTURE_MANAGER_V1_OPTIONS_PAINT_CURSORS;
+ 	if (source->impl->start) {
+-		source->impl->start(source, options & EXT_IMAGE_COPY_CAPTURE_MANAGER_V1_OPTIONS_PAINT_CURSORS);
++		source->impl->start(source, session->paint_cursors);
+ 	}
+ 
+ 	session->resource = session_resource;
+diff --git a/types/wlr_screencopy_v1.c b/types/wlr_screencopy_v1.c
+index 0bdcdc0..bc0eeeb 100644
+--- a/types/wlr_screencopy_v1.c
++++ b/types/wlr_screencopy_v1.c
+@@ -14,6 +14,7 @@
+ #include "wlr-screencopy-unstable-v1-protocol.h"
+ #include "render/pixel_format.h"
+ #include "render/wlr_renderer.h"
++#include "types/wlr_output.h"
+ #include "util/global.h"
+ 
+ #define SCREENCOPY_MANAGER_VERSION 3
+@@ -327,7 +328,8 @@ static void frame_handle_output_commit(struct wl_listener *listener,
+ 	wl_list_remove(&frame->output_commit.link);
+ 	wl_list_init(&frame->output_commit.link);
+ 
+-	struct wlr_buffer *src_buffer = event->state->buffer;
++	struct wlr_buffer *src_buffer = output_get_capture_buffer(output,
++		event->state, frame->overlay_cursor);
+ 	if (frame->box.x < 0 || frame->box.y < 0 ||
+ 			frame->box.x + frame->box.width > src_buffer->width ||
+ 			frame->box.y + frame->box.height > src_buffer->height) {
