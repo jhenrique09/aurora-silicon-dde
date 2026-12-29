@@ -1,0 +1,101 @@
+From: aurora-silicon-dde <noreply@invalid>
+Date: Tue, 29 Dec 2026 12:20:00 -0300
+Subject: [PATCH] mask: complete the back buffer before the children paint
+
+With a fractional scale, moving the pointer during the selection leaves
+one pixel wide lines behind the magnifier, and hovering the toolbar
+leaves partial frames around the buttons.
+
+The mask window is painted into wl_shm buffers that take turns. After a
+partial repaint QtWayland copies the rest from the previous buffer, in
+QWaylandShmBackingStore::finalizeBackBuffer(). toImage() runs that copy
+too, and the blurred panels (DBlurEffectWidget with InWidgetBlend) call
+toImage() from their paint events. The paint engine of the buffer still
+has the system clip of the widget being painted, so the copy is clipped
+away, but the dirty region is reset. The buffer that is committed has old
+content, or none, everywhere outside the repainted area.
+
+The compositor only reads the damaged area, which hides this at integer
+scales. At 125% or 175% the damage is rounded outwards to whole pixels
+and includes a line of old content.
+
+Complete the buffer at the start of the paint event of the mask, which
+runs before the ones of its children, with the system clip removed. The
+later calls to toImage() find nothing left to copy.
+---
+ .../platform/treeland/treelandmaskwindow.cpp       | 31 ++++++++++++++++++++++
+ 1 file changed, 31 insertions(+)
+
+diff --git a/src/screenshot/platform/treeland/treelandmaskwindow.cpp b/src/screenshot/platform/treeland/treelandmaskwindow.cpp
+index 229b078..c32baeb 100644
+--- a/src/screenshot/platform/treeland/treelandmaskwindow.cpp
++++ b/src/screenshot/platform/treeland/treelandmaskwindow.cpp
+@@ -11,6 +11,7 @@
+ 
+ #include <QAbstractSpinBox>
+ #include <QApplication>
++#include <QBackingStore>
+ #include <QCloseEvent>
+ #include <QDebug>
+ #include <QGuiApplication>
+@@ -18,6 +19,7 @@
+ #include <QKeySequence>
+ #include <QLineEdit>
+ #include <QMouseEvent>
++#include <QPaintEngine>
+ #include <QPainter>
+ #include <QPainterPath>
+ #include <QPlainTextEdit>
+@@ -27,8 +29,10 @@
+ #include <QVector>
+ #include <QWindow>
+ #include <QtMath>
++#include <QtGui/private/qpaintengine_p.h>
+ #include <QtWaylandClient/private/qwaylanddisplay_p.h>
+ #include <QtWaylandClient/private/qwaylandwindow_p.h>
++#include <qpa/qplatformbackingstore.h>
+ #include <wayland-client-protocol.h>
+ 
+ struct xdg_toplevel;
+@@ -67,6 +71,31 @@ QScreen *screenForOutput(const OutputDescriptor &output)
+     return QGuiApplication::primaryScreen();
+ }
+ 
++// The blurred panels on the mask (DBlurEffectWidget) read the backing store
++// from their paint events. On Wayland that makes QtWayland complete the back
++// buffer with the previous frame, but at that point the paint engine still has
++// the system clip of the widget being painted: nothing is copied, and the
++// buffer is marked as complete anyway. With a fractional scale the compositor
++// shows some of the old pixels, because damage is rounded outwards to whole
++// pixels: one pixel wide lines behind the magnifier and around the tool
++// buttons.
++// Complete the buffer once, without the clip, before any child paints. The
++// later reads find nothing left to copy.
++void completeBackBuffer(QWidget *window)
++{
++    QBackingStore *store = window->backingStore();
++    if (!store || !store->handle() || !store->paintDevice())
++        return;
++    QPaintEngine *engine = store->paintDevice()->paintEngine();
++    if (!engine || engine->isActive())
++        return;
++
++    const QRegion clip = QPaintEnginePrivate::get(engine)->baseSystemClip;
++    engine->setSystemClip(QRegion());
++    store->handle()->toImage();
++    engine->setSystemClip(clip);
++}
++
+ } // namespace
+ 
+ TreelandMaskWindow::TreelandMaskWindow(const OutputDescriptor &output, QWidget *parent)
+@@ -341,6 +370,8 @@ void TreelandMaskWindow::paintEvent(QPaintEvent *event)
+ {
+     Q_UNUSED(event)
+ 
++    completeBackBuffer(this);
++
+     QPainter painter(this);
+     painter.setRenderHint(QPainter::Antialiasing, true);
+     painter.setRenderHint(QPainter::SmoothPixmapTransform, true);
+-- 

@@ -6,11 +6,13 @@ and how to build them.
 
 ## Aurora Silicon DDE changes
 
-Packaged as `deepin-screen-recorder 6.7.4-4.aurora4`. Screen recording in a Treeland session. `aurora-0001` is a backport of upstream commit 05be16b, which is newer than 6.7.4.
+Packaged as `deepin-screen-recorder 6.7.4-4.aurora5`. Screen recording in a Treeland session. `aurora-0001` is a backport of upstream commit 05be16b, which is newer than 6.7.4.
 
 The first four patches are proposed to the Remix as [Fedora-Remix-DDE/Deepin-Desktop-Environment#3](https://github.com/Fedora-Remix-DDE/Deepin-Desktop-Environment/pull/3).
 
 `aurora-0005` is not part of that pull request; it is proposed upstream as [linuxdeepin/deepin-screen-recorder#1130](https://github.com/linuxdeepin/deepin-screen-recorder/pull/1130). Recordings were choppy on Apple GPUs because each frame was read out of GPU memory through a CPU mapping that is not cached: about three new frames per second at 2560x1440. The patch reads the frame back through the GPU and keeps the CPU mapping as the fallback.
+
+`aurora-0006` removes the lines that the magnifier left behind and the partial frames around the tool buttons at fractional scales. The cause is in QtWayland, which commits an incomplete buffer when a widget reads the backing store while it is being painted. Not sent upstream yet.
 
 ### Patch100: [`aurora-0001-backport-repair-treeland-recording-session-lifecycle.patch`](aurora-0001-backport-repair-treeland-recording-session-lifecycle.patch)
 
@@ -65,3 +67,11 @@ is not always cached. On Apple GPUs (Mesa asahi) it reads at about
 230 MB/s: one 2560x1440 frame takes 275 ms and one 3456x2234 frame
 580 ms, so a 24 fps recording gets about three new frames per second
 and repeats the previous frame in all the other slots.
+
+### Patch105: [`aurora-0006-mask-complete-the-back-buffer-before-children-paint.patch`](aurora-0006-mask-complete-the-back-buffer-before-children-paint.patch)
+
+**mask: complete the back buffer before the children paint**
+
+With a fractional scale, moving the pointer during the selection leaves
+one pixel wide lines behind the magnifier, and hovering the toolbar
+leaves partial frames around the buttons.

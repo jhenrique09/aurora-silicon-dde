@@ -1,6 +1,6 @@
 Name:           deepin-screen-recorder
 Version:        6.7.4
-Release:        4%{?dist}.aurora4
+Release:        4%{?dist}.aurora5
 Summary:        Screen capture and recording tool for the Deepin desktop
 License:        GPL-3.0-or-later AND LGPL-3.0-or-later AND MIT AND CC-BY-4.0 AND CC0-1.0
 URL:            https://github.com/linuxdeepin/deepin-screen-recorder
@@ -26,6 +26,10 @@ Patch103:       https://raw.githubusercontent.com/jhenrique09/aurora-silicon-dde
 # through an uncached CPU mapping, about three new frames per second at
 # 2560x1440. Read it back through the GPU instead.
 Patch104:       https://raw.githubusercontent.com/jhenrique09/aurora-silicon-dde/refs/heads/main/packages/deepin-screen-recorder/aurora-0005-capture-read-linear-dma-buf-frames-back-through-the-gpu.patch
+# At fractional scales the magnifier left lines behind and the toolbar partial
+# frames: the blurred panels read the back buffer while it is being painted,
+# and QtWayland then commits it without the content of the previous frame.
+Patch105:       https://raw.githubusercontent.com/jhenrique09/aurora-silicon-dde/refs/heads/main/packages/deepin-screen-recorder/aurora-0006-mask-complete-the-back-buffer-before-children-paint.patch
 
 BuildRequires:  gcc-c++
 BuildRequires:  make
