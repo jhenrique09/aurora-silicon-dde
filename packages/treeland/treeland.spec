@@ -5,7 +5,7 @@
 
 Name:           treeland
 Version:        0.12.6
-Release:        4.20261226git%{shortcommit}%{?dist}.aurora20
+Release:        4.20261226git%{shortcommit}%{?dist}.aurora21
 Summary:        Wayland compositor for the Deepin desktop environment
 License:        (Apache-2.0 OR LGPL-3.0-only OR GPL-2.0-only OR GPL-3.0-only) AND MIT AND CC0-1.0
 URL:            https://github.com/Fedora-Remix-DDE/treeland-enhanced
@@ -52,6 +52,9 @@ Patch113:       https://raw.githubusercontent.com/jhenrique09/aurora-silicon-dde
 # without a cursor plane. Needs dde-wlroots 0.20.2-16.*.aurora5, which is linked
 # statically; it does not build against an older one.
 Patch114:       https://raw.githubusercontent.com/jhenrique09/aurora-silicon-dde/refs/heads/main/packages/treeland/aurora-0015-output-keep-the-cursor-out-of-captures-that-did-not-ask-for-it.patch
+# aurora-silicon-dde: Firefox, Thunderbird and other GTK 3 applications opened
+# in a tiny window when they were not maximized
+Patch115:       https://raw.githubusercontent.com/jhenrique09/aurora-silicon-dde/refs/heads/main/packages/treeland/aurora-0016-surface-send-enter-only-after-a-window-is-mapped.patch
 # aurora-silicon-dde: night light on outputs with a color matrix but no gamma
 # LUT. Needs the CTM support of dde-wlroots 0.20.2-16.*.aurora2, which is linked
 # statically; against a dde-wlroots without it this builds but changes nothing.
@@ -279,6 +282,10 @@ popd
 #   dh_installsystemd --no-start --no-stop-on-upgrade
 
 %changelog
+* Tue Dec 29 2026 aurora-silicon-dde <noreply@invalid> - 0.12.6-4.20261226gitd8e57fe.aurora21
+- Send wl_surface.enter only after a window is mapped. Firefox, Thunderbird and
+  other GTK 3 applications opened in a tiny window when they were not maximized.
+
 * Tue Dec 29 2026 aurora-silicon-dde <noreply@invalid> - 0.12.6-4.20261226gitd8e57fe.aurora20
 - Screenshots and recordings that do not ask for the cursor no longer contain it
   on outputs without a cursor plane. Build against dde-wlroots

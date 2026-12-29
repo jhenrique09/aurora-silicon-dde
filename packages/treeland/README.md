@@ -6,11 +6,11 @@ and how to build them.
 
 ## Aurora Silicon DDE changes
 
-Packaged as `treeland 0.12.6-4.20261226git.aurora20`. Brightness of a panel that has a backlight and no gamma LUT, with a perceptual curve; corner radius of popups shown again; the Info key; lines around a software cursor; the dock that vanished with a high window opacity; selections lost in Zed while fcitx5 runs; menus that opened on the screen next to a maximized window; a crash when an application updates a cursor that is no longer shown; night light through the color matrix of the CRTC; fingerprint on the lock screen; a mode list that changes in a running session; a transient white point; the version centered next to the logo of the login and lock screens, and the name and logo of a remix of Fedora there; no cursor in screenshots and recordings that did not ask for it.
+Packaged as `treeland 0.12.6-4.20261226git.aurora21`. Brightness of a panel that has a backlight and no gamma LUT, with a perceptual curve; corner radius of popups shown again; the Info key; lines around a software cursor; the dock that vanished with a high window opacity; selections lost in Zed while fcitx5 runs; menus that opened on the screen next to a maximized window; a crash when an application updates a cursor that is no longer shown; night light through the color matrix of the CRTC; fingerprint on the lock screen; a mode list that changes in a running session; a transient white point; the version centered next to the logo of the login and lock screens, and the name and logo of a remix of Fedora there; no cursor in screenshots and recordings that did not ask for it; new windows of Firefox, Thunderbird and other GTK 3 applications in the size they ask for.
 
 Build the `ddm` and `dde-wlroots` of this project first: the spec needs `ddm-devel(fingerprint-unlock)` and the `.aurora5` dde-wlroots, which is linked statically.
 
-`aurora-0002` and the rounding part of `aurora-0001` are proposed upstream as [linuxdeepin/treeland#1919](https://github.com/linuxdeepin/treeland/pull/1919), `aurora-0301` as [#1920](https://github.com/linuxdeepin/treeland/pull/1920), `aurora-0008` as [#1928](https://github.com/linuxdeepin/treeland/pull/1928), `aurora-0009` as [#1926](https://github.com/linuxdeepin/treeland/pull/1926), `aurora-0010` as [#1927](https://github.com/linuxdeepin/treeland/pull/1927). `aurora-0011` as [#1930](https://github.com/linuxdeepin/treeland/pull/1930), for the crash reported in [#1929](https://github.com/linuxdeepin/treeland/issues/1929). `aurora-0012` to `aurora-0015` have not been sent upstream yet.
+`aurora-0002` and the rounding part of `aurora-0001` are proposed upstream as [linuxdeepin/treeland#1919](https://github.com/linuxdeepin/treeland/pull/1919), `aurora-0301` as [#1920](https://github.com/linuxdeepin/treeland/pull/1920), `aurora-0008` as [#1928](https://github.com/linuxdeepin/treeland/pull/1928), `aurora-0009` as [#1926](https://github.com/linuxdeepin/treeland/pull/1926), `aurora-0010` as [#1927](https://github.com/linuxdeepin/treeland/pull/1927). `aurora-0011` as [#1930](https://github.com/linuxdeepin/treeland/pull/1930), for the crash reported in [#1929](https://github.com/linuxdeepin/treeland/issues/1929). `aurora-0003` as [#1951](https://github.com/linuxdeepin/treeland/pull/1951), `aurora-0013` as [#1949](https://github.com/linuxdeepin/treeland/pull/1949) and `aurora-0014` as [#1950](https://github.com/linuxdeepin/treeland/pull/1950). `aurora-0012`, `aurora-0015` and `aurora-0016` have not been sent upstream yet.
 
 ### Patch100: [`aurora-0001-output-apply-backlight-brightness-without-gamma-lut.patch`](aurora-0001-output-apply-backlight-brightness-without-gamma-lut.patch)
 
@@ -163,6 +163,18 @@ An output without a plane for the cursor gets a frame with the cursor painted
 into it. Screen captures copy this frame, so every screenshot and recording
 contained the cursor. The screenshot tool showed it as a second pointer that
 did not move, below the real one.
+
+### Patch115: [`aurora-0016-surface-send-enter-only-after-a-window-is-mapped.patch`](aurora-0016-surface-send-enter-only-after-a-window-is-mapped.patch)
+
+**surface: send wl_surface.enter only after a window is mapped**
+
+A new window was told which output it is on as soon as it was created, before
+its first configure. GTK 3 reacts to the event by updating the scale of the
+window, and replaces the size the application asked for with the size the
+unmapped window has, a 200x200 placeholder. The configure that follows leaves
+the size to the client, so the window opened tiny. Firefox and Thunderbird
+always did unless they were maximized, and so does any GTK 3 application that
+realizes a window before it resizes it.
 
 ### Patch201: [`aurora-0201-output-apply-color-temperature-through-color-matrix.patch`](aurora-0201-output-apply-color-temperature-through-color-matrix.patch)
 

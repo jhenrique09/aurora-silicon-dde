@@ -1,0 +1,393 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: aurora-silicon-dde <noreply@invalid>
+Date: Tue, 29 Dec 2026 16:20:00 -0300
+Subject: [PATCH] surface: send wl_surface.enter only after a window is mapped
+
+A new window was told which output it is on as soon as it was created, before
+its first configure. GTK 3 reacts to the event by updating the scale of the
+window, and replaces the size the application asked for with the size the
+unmapped window has, a 200x200 placeholder. The configure that follows leaves
+the size to the client, so the window opened tiny. Firefox and Thunderbird
+always did unless they were maximized, and so does any GTK 3 application that
+realizes a window before it resizes it.
+
+A window that is not mapped is not on any output. Hold the event back until it
+is mapped, as other compositors do. The output is still recorded right away:
+the preferred scale depends on it and has to reach the client before the first
+frame.
+
+---
+diff --git a/tests/protocols/CMakeLists.txt b/tests/protocols/CMakeLists.txt
+index b2f8724..3e36e7e 100644
+--- a/tests/protocols/CMakeLists.txt
++++ b/tests/protocols/CMakeLists.txt
+@@ -27,6 +27,8 @@ add_subdirectory(pointer-implicit-grab)
+ # Captures of an output with and without cursors, on an output that has no plane
+ # for the cursor and on one that has.
+ add_subdirectory(output-capture-cursor)
++# When a client is told which output its new window is on.
++add_subdirectory(xdg-toplevel-output-enter)
+ add_subdirectory(input-method-unstable-v2)
+ add_subdirectory(virtual-keyboard-unstable-v1)
+ add_subdirectory(wlr-data-control-unstable-v1)
+diff --git a/tests/protocols/xdg-toplevel-output-enter/CMakeLists.txt b/tests/protocols/xdg-toplevel-output-enter/CMakeLists.txt
+new file mode 100644
+index 0000000..d4abbe0
+--- /dev/null
++++ b/tests/protocols/xdg-toplevel-output-enter/CMakeLists.txt
+@@ -0,0 +1,7 @@
++# SPDX-License-Identifier: Apache-2.0 OR LGPL-3.0-only OR GPL-2.0-only OR GPL-3.0-only
++treeland_add_protocol_test(
++    NAME xdg_toplevel_output_enter
++    XML "${WAYLAND_PROTOCOLS_DATADIR}/staging/fractional-scale/fractional-scale-v1.xml"
++    SETUP "${CMAKE_CURRENT_SOURCE_DIR}/setup.cpp"
++    CLIENT "${CMAKE_CURRENT_SOURCE_DIR}/xdg-toplevel-output-enter.c"
++)
+diff --git a/tests/protocols/xdg-toplevel-output-enter/README.md b/tests/protocols/xdg-toplevel-output-enter/README.md
+new file mode 100644
+index 0000000..b6fb188
+--- /dev/null
++++ b/tests/protocols/xdg-toplevel-output-enter/README.md
+@@ -0,0 +1,14 @@
++# xdg_toplevel and wl_surface.enter
++
++Checks when a client is told which output its new window is on:
++
++- no `wl_surface.enter` before the window is mapped, and one afterwards;
++- the preferred fractional scale arrives before the window is mapped, so the
++  first frame can use it;
++- a window that is closed before it is mapped;
++- the output of a window that is not mapped yet is unplugged: the client gets no
++  `leave` for an output it was never told about, and the window enters the other
++  output when it is mapped.
++
++GTK 3 replaces the size an application asked for with a 200x200 placeholder when
++`enter` arrives before the first `configure`.
+diff --git a/tests/protocols/xdg-toplevel-output-enter/setup.cpp b/tests/protocols/xdg-toplevel-output-enter/setup.cpp
+new file mode 100644
+index 0000000..65173e3
+--- /dev/null
++++ b/tests/protocols/xdg-toplevel-output-enter/setup.cpp
+@@ -0,0 +1,41 @@
++// Copyright (C) 2026 UnionTech Software Technology Co., Ltd.
++// SPDX-License-Identifier: Apache-2.0 OR LGPL-3.0-only OR GPL-2.0-only OR GPL-3.0-only
++#include "xdg-toplevel-output-enter.h"
++#include "server-bridge.h"
++#include "core/rootsurfacecontainer.h"
++#include "core/waylandserver.h"
++#include "surface/surfacewrapper.h"
++
++#include <wbackend.h>
++#include <woutput.h>
++#include <wsurface.h>
++#include <wlr_all.h>
++
++static WaylandServer *g_server = nullptr;
++
++void protocol_test_setup(WaylandServer *server)
++{
++    g_server = server;
++    // The second one: the headless backend starts with an output of its own.
++    [[maybe_unused]] auto *output = add_headless_output(server->backend(), false);
++    Q_ASSERT(output);
++}
++
++void output_enter_unplug_window_output(void *data)
++{
++    auto *state = static_cast<output_enter_removal *>(data);
++    WOutput *target = nullptr;
++    const auto surfaces = g_server->rootSurfaceContainer()->surfaces();
++    for (auto *wrapper : surfaces) {
++        if (wrapper->type() != SurfaceWrapper::Type::XdgToplevel || !wrapper->surface()
++            || wrapper->surface()->mapped() || wrapper->surface()->outputs().isEmpty())
++            continue;
++        target = wrapper->surface()->outputs().first();
++        break;
++    }
++    if (target) {
++        wlr_output_destroy(target->handle());
++        state->removed = 1;
++    }
++    state->remaining = g_server->rootSurfaceContainer()->outputs().size();
++}
+diff --git a/tests/protocols/xdg-toplevel-output-enter/xdg-toplevel-output-enter.c b/tests/protocols/xdg-toplevel-output-enter/xdg-toplevel-output-enter.c
+new file mode 100644
+index 0000000..044964b
+--- /dev/null
++++ b/tests/protocols/xdg-toplevel-output-enter/xdg-toplevel-output-enter.c
+@@ -0,0 +1,145 @@
++// Copyright (C) 2026 UnionTech Software Technology Co., Ltd.
++// SPDX-License-Identifier: Apache-2.0 OR LGPL-3.0-only OR GPL-2.0-only OR GPL-3.0-only
++// A window is on an output once it is mapped, so wl_surface.enter must not
++// arrive before that. GTK 3 loses the size of a new window when it does. The
++// preferred scale is different: the client needs it for its first frame.
++#include "xdg-toplevel-output-enter.h"
++#include "client-connection.h"
++#include "server-bridge-api.h"
++#include "xdg-toplevel-client.h"
++#include "fractional-scale-v1-client-protocol.h"
++
++#include <string.h>
++
++enum { MAX_OUTPUTS = 4 };
++
++struct window {
++    struct xdg_toplevel_client client;
++    struct wp_fractional_scale_v1 *scale;
++    int enter_count;
++    int leave_count;
++    int scale_count;
++};
++
++static void surface_enter(void *data, struct wl_surface *surface, struct wl_output *output)
++{
++    (void)surface;
++    (void)output;
++    ((struct window *)data)->enter_count++;
++}
++
++static void surface_leave(void *data, struct wl_surface *surface, struct wl_output *output)
++{
++    (void)surface;
++    (void)output;
++    ((struct window *)data)->leave_count++;
++}
++
++static const struct wl_surface_listener surface_listener = {
++    .enter = surface_enter,
++    .leave = surface_leave,
++};
++
++static void preferred_scale(void *data, struct wp_fractional_scale_v1 *object, uint32_t scale)
++{
++    (void)object;
++    (void)scale;
++    ((struct window *)data)->scale_count++;
++}
++
++static const struct wp_fractional_scale_v1_listener scale_listener = {
++    .preferred_scale = preferred_scale,
++};
++
++// Creates a window and waits for its first configure, but attaches no buffer.
++static int open_pending(struct client_connection *connection,
++                        struct wp_fractional_scale_manager_v1 *manager,
++                        struct window *window)
++{
++    memset(window, 0, sizeof(*window));
++    if (!TEST_CHECK(xdg_toplevel_client_create_pending(connection, &window->client)))
++        return 0;
++    wl_surface_add_listener(window->client.surface, &surface_listener, window);
++    window->scale = wp_fractional_scale_manager_v1_get_fractional_scale(manager,
++                                                                      window->client.surface);
++    wp_fractional_scale_v1_add_listener(window->scale, &scale_listener, window);
++    for (int i = 0; i < 3; ++i) {
++        if (!TEST_CHECK(wl_display_roundtrip(connection->display) >= 0))
++            return 0;
++    }
++    return TEST_CHECK(window->client.configured) && TEST_CHECK(window->enter_count == 0)
++        && TEST_CHECK(window->leave_count == 0) && TEST_CHECK(window->scale_count > 0);
++}
++
++static void close_window(struct client_connection *connection, struct window *window)
++{
++    if (window->scale)
++        wp_fractional_scale_v1_destroy(window->scale);
++    window->scale = NULL;
++    xdg_toplevel_client_destroy(&window->client);
++    wl_display_roundtrip(connection->display);
++}
++
++static int map_and_check(struct client_connection *connection, struct window *window)
++{
++    if (!TEST_CHECK(xdg_toplevel_client_complete_map(connection, &window->client)))
++        return 0;
++    wl_display_roundtrip(connection->display);
++    return TEST_CHECK(window->enter_count > 0)
++        && TEST_CHECK(window->enter_count - window->leave_count == 1);
++}
++
++int protocol_test_run(const char *socket_name)
++{
++    struct client_connection connection;
++    if (!TEST_CHECK(client_connect(&connection, socket_name)))
++        return 1;
++
++    int failed = 1;
++    struct window window = { 0 };
++    struct output_enter_removal removal;
++    struct wl_output *outputs[MAX_OUTPUTS];
++    int output_count = 0;
++    // The compositor can only send enter for outputs that the client has bound.
++    for (uint32_t i = 0; i < connection.global_count && output_count < MAX_OUTPUTS; ++i) {
++        if (strcmp(connection.globals[i].interface, wl_output_interface.name) == 0)
++            outputs[output_count++] = client_bind_global(&connection, connection.globals[i].name,
++                                                         &wl_output_interface, 1);
++    }
++    struct wp_fractional_scale_manager_v1 *manager =
++        client_bind(&connection, wp_fractional_scale_manager_v1_interface.name,
++                    &wp_fractional_scale_manager_v1_interface, 1);
++    if (!TEST_CHECK(output_count == 2) || !TEST_CHECK(manager != NULL))
++        goto cleanup;
++
++    // A window that is mapped, and one that is closed before it is.
++    if (!open_pending(&connection, manager, &window) || !map_and_check(&connection, &window))
++        goto cleanup;
++    close_window(&connection, &window);
++    if (!open_pending(&connection, manager, &window))
++        goto cleanup;
++    close_window(&connection, &window);
++
++    // The output goes away while the client does not know about it yet.
++    if (!open_pending(&connection, manager, &window))
++        goto cleanup;
++    if (TEST_READ_SERVER(output_enter_unplug_window_output, &removal, "unplug failed"))
++        goto cleanup;
++    if (!TEST_CHECK(removal.removed == 1) || !TEST_CHECK(removal.remaining == 1))
++        goto cleanup;
++    wl_display_roundtrip(connection.display);
++    if (!TEST_CHECK(window.enter_count == 0) || !TEST_CHECK(window.leave_count == 0))
++        goto cleanup;
++    if (!map_and_check(&connection, &window))
++        goto cleanup;
++    failed = 0;
++
++cleanup:
++    close_window(&connection, &window);
++    if (manager)
++        wp_fractional_scale_manager_v1_destroy(manager);
++    for (int i = 0; i < output_count; ++i)
++        wl_output_destroy(outputs[i]);
++    client_disconnect(&connection);
++    return failed;
++}
+diff --git a/tests/protocols/xdg-toplevel-output-enter/xdg-toplevel-output-enter.h b/tests/protocols/xdg-toplevel-output-enter/xdg-toplevel-output-enter.h
+new file mode 100644
+index 0000000..e381778
+--- /dev/null
++++ b/tests/protocols/xdg-toplevel-output-enter/xdg-toplevel-output-enter.h
+@@ -0,0 +1,20 @@
++// Copyright (C) 2026 UnionTech Software Technology Co., Ltd.
++// SPDX-License-Identifier: Apache-2.0 OR LGPL-3.0-only OR GPL-2.0-only OR GPL-3.0-only
++#pragma once
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++struct output_enter_removal {
++    int removed;   // an output the pending window was recorded on is gone
++    int remaining; // outputs that are left
++};
++
++// Runs on the compositor thread. Unplugs the output that the only window is
++// recorded on, while the window is not mapped yet.
++void output_enter_unplug_window_output(void *data);
++
++#ifdef __cplusplus
++}
++#endif
+diff --git a/waylib/src/server/kernel/private/wsurface_p.h b/waylib/src/server/kernel/private/wsurface_p.h
+index a42b4e2..6c81ec7 100644
+--- a/waylib/src/server/kernel/private/wsurface_p.h
++++ b/waylib/src/server/kernel/private/wsurface_p.h
+@@ -29,6 +29,8 @@ public:
+     void init();
+     void connect();
+     void updateOutputs();
++    bool shouldDeferOutputEnter() const;
++    void sendPendingOutputEnters();
+     void setBuffer(wlr_buffer *newBuffer);
+     void updateBuffer();
+     void updateBufferOffset();
+@@ -63,6 +65,9 @@ public:
+     bool needsFrame = false;
+     WBufferUnlockPtr buffer;
+     QList<WOutput*> outputs;
++    // The part of outputs that the client has not been told about yet, see
++    // shouldDeferOutputEnter().
++    QList<WOutput*> pendingOutputs;
+     WOutput *framePacingOutput = nullptr;
+     QMetaObject::Connection frameDoneConnection;
+     QPoint bufferOffset;
+diff --git a/waylib/src/server/kernel/wsurface.cpp b/waylib/src/server/kernel/wsurface.cpp
+index d93c6ab..aaf4044 100644
+--- a/waylib/src/server/kernel/wsurface.cpp
++++ b/waylib/src/server/kernel/wsurface.cpp
+@@ -15,6 +15,8 @@
+ 
+ #include <QDebug>
+ 
++#include <utility>
++
+ WAYLIB_SERVER_BEGIN_NAMESPACE
+ 
+ WSurfacePrivate::WSurfacePrivate(WSurface *qq, wlr_surface *handle)
+@@ -73,6 +75,7 @@ void WSurfacePrivate::connect()
+                                         q->buffer());
+         });
+     }
++    q->listeners()->add(&handle->events.map, this, &WSurfacePrivate::sendPendingOutputEnters);
+     q->listeners()->add(&handle->events.map, q, &WSurface::mappedChanged);
+     q->listeners()->add(&handle->events.unmap, q, &WSurface::mappedChanged);
+     q->listeners()->add(&handle->events.new_subsurface, q,
+@@ -103,9 +106,35 @@ void WSurfacePrivate::updateOutputs()
+         }
+     }
+ 
++    for (auto *o : std::as_const(pendingOutputs)) {
++        outputs << o;
++        if (!framePacingOutput
++            || framePacingOutput->handle()->refresh < o->handle()->refresh) {
++            framePacingOutput = o;
++        }
++    }
++
+     updatePreferredBufferScale();
+ }
+ 
++// A window that is not mapped yet is not on any output, so wl_surface.enter has
++// to wait until it is. GTK 3 depends on this: an enter event before the first
++// configure makes it replace the size the application asked for with the
++// placeholder size of the unmapped window, and the window opens tiny. The
++// output is still recorded right away, because the preferred scale has to reach
++// the client before it draws its first frame.
++bool WSurfacePrivate::shouldDeferOutputEnter() const
++{
++    return !handle->mapped && wlr_xdg_toplevel_try_from_wlr_surface(handle);
++}
++
++void WSurfacePrivate::sendPendingOutputEnters()
++{
++    const auto pending = std::exchange(pendingOutputs, {});
++    for (auto *output : pending)
++        wlr_surface_send_enter(handle, output->handle());
++}
++
+ void WSurfacePrivate::setBuffer(wlr_buffer *newBuffer)
+ {
+     if (buffer) {
+@@ -492,7 +521,10 @@ void WSurface::enterOutput(WOutput *output)
+     W_D(WSurface);
+     if (d->outputs.contains(output))
+         return;
+-    wlr_surface_send_enter(handle(), output->handle());
++    if (d->shouldDeferOutputEnter())
++        d->pendingOutputs << output;
++    else
++        wlr_surface_send_enter(handle(), output->handle());
+ 
+     QObject::connect(output, &WOutput::beforeDestroy, this, [this, output] {
+         leaveOutput(output);
+@@ -531,7 +563,8 @@ void WSurface::leaveOutput(WOutput *output)
+     W_D(WSurface);
+     if (!d->outputs.contains(output))
+         return;
+-    wlr_surface_send_leave(handle(), output->handle());
++    if (!d->pendingOutputs.removeOne(output))
++        wlr_surface_send_leave(handle(), output->handle());
+ 
+     output->disconnect(this);
+     d->updateOutputs();
+-- 
+2.55.0
