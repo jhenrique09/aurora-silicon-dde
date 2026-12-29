@@ -5,7 +5,7 @@
 
 Name:           treeland
 Version:        0.12.6
-Release:        4.20261226git%{shortcommit}%{?dist}.aurora21
+Release:        4.20261226git%{shortcommit}%{?dist}.aurora22
 Summary:        Wayland compositor for the Deepin desktop environment
 License:        (Apache-2.0 OR LGPL-3.0-only OR GPL-2.0-only OR GPL-3.0-only) AND MIT AND CC0-1.0
 URL:            https://github.com/Fedora-Remix-DDE/treeland-enhanced
@@ -282,6 +282,10 @@ popd
 #   dh_installsystemd --no-start --no-stop-on-upgrade
 
 %changelog
+* Tue Dec 29 2026 aurora-silicon-dde <noreply@invalid> - 0.12.6-4.20261226gitd8e57fe.aurora22
+- Login and lock screens: look for the logo of the remix in every size of
+  hicolor, also as XPM, and keep a plain backslash in its name.
+
 * Tue Dec 29 2026 aurora-silicon-dde <noreply@invalid> - 0.12.6-4.20261226gitd8e57fe.aurora21
 - Send wl_surface.enter only after a window is mapped. Firefox, Thunderbird and
   other GTK 3 applications opened in a tiny window when they were not maximized.

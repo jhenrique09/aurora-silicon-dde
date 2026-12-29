@@ -15,15 +15,15 @@ an SVG, so load it larger and scale it down.
 Without a LOGO that can be found the logo stays the one from before. On
 Fedora itself, and on Deepin, nothing changes.
 ---
- src/plugins/lockscreen/logoprovider.cpp | 100 ++++++++++++++++++++++++++++++++
+ src/plugins/lockscreen/logoprovider.cpp | 102 ++++++++++++++++++++++++++++++++
  src/plugins/lockscreen/qml/LockView.qml |   6 ++
- 2 files changed, 106 insertions(+)
+ 2 files changed, 108 insertions(+)
 
 diff --git a/src/plugins/lockscreen/logoprovider.cpp b/src/plugins/lockscreen/logoprovider.cpp
-index 5db71b0..1b16a18 100644
+index 5db71b0..04f7aed 100644
 --- a/src/plugins/lockscreen/logoprovider.cpp
 +++ b/src/plugins/lockscreen/logoprovider.cpp
-@@ -6,12 +6,109 @@
+@@ -6,12 +6,111 @@
  
  #include <DSysInfo>
  
@@ -66,7 +66,7 @@ index 5db71b0..1b16a18 100644
 +                value = value.mid(1, value.size() - 2);
 +                // Inside double quotes the shell escapes are \" \$ \` and \\.
 +                if (quote == QLatin1Char('"'))
-+                    value.replace(QRegularExpression(QStringLiteral("\\\\(.)")),
++                    value.replace(QRegularExpression(QStringLiteral("\\\\([\"$`\\\\])")),
 +                                  QStringLiteral("\\1"));
 +            }
 +            values.insert(line.left(equals), value);
@@ -84,12 +84,14 @@ index 5db71b0..1b16a18 100644
 +        return {};
 +
 +    QStringList candidates;
-+    for (const char *size : { "scalable", "512x512", "256x256", "128x128", "96x96" }) {
-+        for (const char *suffix : { "svg", "png" })
++    for (const char *size : { "scalable", "512x512", "256x256", "192x192", "128x128", "96x96",
++                              "72x72", "64x64", "48x48", "36x36", "32x32", "24x24", "22x22",
++                              "16x16" }) {
++        for (const char *suffix : { "svg", "png", "xpm" })
 +            candidates << QStringLiteral("icons/hicolor/%1/apps/%2.%3")
 +                              .arg(QLatin1String(size), iconName, QLatin1String(suffix));
 +    }
-+    for (const char *suffix : { "svg", "png" })
++    for (const char *suffix : { "svg", "png", "xpm" })
 +        candidates << QStringLiteral("pixmaps/%1.%2").arg(iconName, QLatin1String(suffix));
 +
 +    for (const QString &candidate : std::as_const(candidates)) {
@@ -133,7 +135,7 @@ index 5db71b0..1b16a18 100644
      auto url = QUrl::fromUserInput(DSysInfo::distributionOrgLogo(DSysInfo::Distribution,
                                                                   DSysInfo::Transparent,
                                                                   "qrc:/dsg/icons/logo.svg"));
-@@ -20,6 +117,9 @@ DCORE_USE_NAMESPACE
+@@ -20,6 +119,9 @@ DCORE_USE_NAMESPACE
  
  [[nodiscard]] QString LogoProvider::version() const noexcept
  {
@@ -144,7 +146,7 @@ index 5db71b0..1b16a18 100644
          return {};
      }
 diff --git a/src/plugins/lockscreen/qml/LockView.qml b/src/plugins/lockscreen/qml/LockView.qml
-index e12de7a..55780c4 100644
+index 67ec177..f7c8521 100644
 --- a/src/plugins/lockscreen/qml/LockView.qml
 +++ b/src/plugins/lockscreen/qml/LockView.qml
 @@ -139,7 +139,13 @@ FocusScope {
