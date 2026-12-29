@@ -6,7 +6,7 @@ and how to build them.
 
 ## Aurora Silicon DDE changes
 
-Packaged as `dde-wlroots 0.20.2-16.20261225git.aurora3`. Color matrix (CTM) of the CRTC for matrix color transforms, the Vulkan renderer on hardware where the display device has no render node, and mode lists that change while an output stays connected. `aurora-0001`, `aurora-0003` and `aurora-0004` are backports of wlroots commits that are not in a release yet. `aurora-0005` and `aurora-0006` are proposed as [Fedora-Remix-DDE/dde-wlroots-enhanced#1](https://github.com/Fedora-Remix-DDE/dde-wlroots-enhanced/pull/1) and [linuxdeepin/dde-wlroots#14](https://github.com/linuxdeepin/dde-wlroots/pull/14).
+Packaged as `dde-wlroots 0.20.2-16.20261225git.aurora4`. Color matrix (CTM) of the CRTC for matrix color transforms, the Vulkan renderer on hardware where the display device has no render node, and mode lists that change while an output stays connected. `aurora-0001`, `aurora-0003` and `aurora-0004` are backports of wlroots commits that are not in a release yet. `aurora-0005` and `aurora-0006` are proposed as [Fedora-Remix-DDE/dde-wlroots-enhanced#1](https://github.com/Fedora-Remix-DDE/dde-wlroots-enhanced/pull/1) and [linuxdeepin/dde-wlroots#14](https://github.com/linuxdeepin/dde-wlroots/pull/14).
 
 ### Patch100: [`aurora-0001-backend-drm-skip-legacy-gamma-on-crtcs-without-it.patch`](aurora-0001-backend-drm-skip-legacy-gamma-on-crtcs-without-it.patch)
 

@@ -23,17 +23,17 @@ backend do so when the kernel stops offering them.
   looking for it on the list. The compositor decides whether it can still
   be used, and a configuration made before the change has an old serial and
   is cancelled anyway.
+- Ignore set_mode for a mode that was retired: it is not a protocol error,
+  and not a request for a custom mode either.
 - Send done when only the list changed.
 
 test/run-mode-tests.sh builds and runs the test against a built tree; it is
 not wired into the CMake build.
 ---
- test/run-mode-tests.sh              |  34 ++++
- test/test_output_management_modes.c | 262 ++++++++++++++++++++++++++++
- types/wlr_output_management_v1.c    | 106 ++++++++---
- 3 files changed, 381 insertions(+), 21 deletions(-)
- create mode 100755 test/run-mode-tests.sh
- create mode 100644 test/test_output_management_modes.c
+ test/run-mode-tests.sh              |  34 +++++
+ test/test_output_management_modes.c | 263 ++++++++++++++++++++++++++++++++++++
+ types/wlr_output_management_v1.c    | 112 ++++++++++++---
+ 3 files changed, 387 insertions(+), 22 deletions(-)
 
 diff --git a/test/run-mode-tests.sh b/test/run-mode-tests.sh
 new file mode 100755
@@ -77,10 +77,10 @@ index 0000000..ec7b77d
 +exit $rc
 diff --git a/test/test_output_management_modes.c b/test/test_output_management_modes.c
 new file mode 100644
-index 0000000..312d0b9
+index 0000000..86f6325
 --- /dev/null
 +++ b/test/test_output_management_modes.c
-@@ -0,0 +1,262 @@
+@@ -0,0 +1,263 @@
 +// Checks what a wlr-output-management client sees when the mode list of an
 +// output changes while the output exists.
 +//
@@ -325,9 +325,10 @@ index 0000000..312d0b9
 +	assert(a_hidden->finished && find(&a, 1920, 1080) != NULL);
 +	assert(find(&b, 3456, 2160) == NULL);
 +
-+	// A retired mode object is inert, using it is not a protocol error
++	// A retired mode object is inert. Using it is not a protocol error, and
++	// not a request for a custom mode either.
 +	client_apply(&a, a_hidden);
-+	assert(applied == 2 && applied_mode == NULL);
++	assert(applied == 2 && applied_mode == &shown);
 +
 +	// The mode comes back as a new object
 +	wl_list_remove(&shown.link);
@@ -344,7 +345,7 @@ index 0000000..312d0b9
 +	_exit(0);
 +}
 diff --git a/types/wlr_output_management_v1.c b/types/wlr_output_management_v1.c
-index 6c20d16..54a88cd 100644
+index 6c20d16..3605780 100644
 --- a/types/wlr_output_management_v1.c
 +++ b/types/wlr_output_management_v1.c
 @@ -113,6 +113,16 @@ static bool head_has_custom_mode_resource(
@@ -364,18 +365,19 @@ index 6c20d16..54a88cd 100644
  
  static void config_head_destroy(
  		struct wlr_output_configuration_head_v1 *config_head) {
-@@ -191,12 +201,14 @@ static void config_head_handle_set_mode(struct wl_client *client,
+@@ -191,17 +201,23 @@ static void config_head_handle_set_mode(struct wl_client *client,
  	// Mode can be NULL if the output uses a custom mode (in which case we
  	// expose a virtual mode with user data set to NULL).
  	struct wlr_output_mode *mode = mode_from_resource(mode_resource);
 -	struct wlr_output *output = config_head->state.output;
  
-+	// Look for the resource instead of the mode: the backend may have
-+	// withdrawn the mode without the client knowing yet.
- 	bool found = mode == NULL;
+-	bool found = mode == NULL;
 -	struct wlr_output_mode *m;
 -	wl_list_for_each(m, &output->modes, link) {
 -		if (mode == m) {
++	// Look for the resource instead of the mode: the backend may have
++	// withdrawn the mode without the client knowing yet.
++	bool found = false;
 +	struct wlr_output_head_v1 *head;
 +	wl_list_for_each(head, &config_head->config->manager->heads, link) {
 +		if (head->state.output == config_head->state.output &&
@@ -383,7 +385,16 @@ index 6c20d16..54a88cd 100644
  			found = true;
  			break;
  		}
-@@ -735,6 +747,17 @@ static void send_mode_state(struct wl_resource *mode_resource,
+ 	}
+ 
++	if (!found && mode == NULL) {
++		// Retired: the client has been told that the mode is finished
++		return;
++	}
+ 	if (!found) {
+ 		wl_resource_post_error(config_head_resource,
+ 			ZWLR_OUTPUT_CONFIGURATION_HEAD_V1_ERROR_INVALID_MODE,
+@@ -735,6 +751,17 @@ static void send_mode_state(struct wl_resource *mode_resource,
  	}
  }
  
@@ -401,7 +412,7 @@ index 6c20d16..54a88cd 100644
  static void output_mode_handle_resource_destroy(struct wl_resource *resource) {
  	wl_list_remove(wl_resource_get_link(resource));
  }
-@@ -771,6 +794,50 @@ static struct wl_resource *head_send_mode(struct wlr_output_head_v1 *head,
+@@ -771,6 +798,50 @@ static struct wl_resource *head_send_mode(struct wlr_output_head_v1 *head,
  	return mode_resource;
  }
  
@@ -452,7 +463,7 @@ index 6c20d16..54a88cd 100644
  // Sends new head state to a client.
  static void head_send_state(struct wlr_output_head_v1 *head,
  		struct wl_resource *head_resource, uint32_t state) {
-@@ -895,6 +962,11 @@ static void manager_send_head(struct wlr_output_manager_v1 *manager,
+@@ -895,6 +966,11 @@ static void manager_send_head(struct wlr_output_manager_v1 *manager,
  		head_send_mode(head, head_resource, mode);
  	}
  
@@ -464,7 +475,7 @@ index 6c20d16..54a88cd 100644
  	if (head->state.mode == NULL && head->state.enabled) {
  		// Output doesn't have a fixed mode set. Send a virtual one.
  		head_send_mode(head, head_resource, NULL);
-@@ -937,24 +1009,14 @@ static bool manager_update_head(struct wlr_output_manager_v1 *manager,
+@@ -937,24 +1013,14 @@ static bool manager_update_head(struct wlr_output_manager_v1 *manager,
  
  	// If  a mode was added to wlr_output.modes we need to add the new mode
  	// to the wlr_output_head
@@ -495,7 +506,7 @@ index 6c20d16..54a88cd 100644
  	}
  
  	if (next->mode == NULL && next->enabled) {
-@@ -978,7 +1040,9 @@ static bool manager_update_head(struct wlr_output_manager_v1 *manager,
+@@ -978,7 +1044,9 @@ static bool manager_update_head(struct wlr_output_manager_v1 *manager,
  		}
  	}
  

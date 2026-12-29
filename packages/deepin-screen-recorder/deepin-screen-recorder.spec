@@ -1,6 +1,6 @@
 Name:           deepin-screen-recorder
 Version:        6.7.4
-Release:        4%{?dist}.aurora3
+Release:        4%{?dist}.aurora4
 Summary:        Screen capture and recording tool for the Deepin desktop
 License:        GPL-3.0-or-later AND LGPL-3.0-or-later AND MIT AND CC-BY-4.0 AND CC0-1.0
 URL:            https://github.com/linuxdeepin/deepin-screen-recorder

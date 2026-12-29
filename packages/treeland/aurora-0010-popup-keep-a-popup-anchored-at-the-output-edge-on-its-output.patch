@@ -12,91 +12,180 @@ is the first pixel of the next output, and the popup was moved there.
 With a second screen to the right, the main menu of a maximized Chrome opened
 on that screen.
 
-Evaluate the anchor point on the last pixel inside of the anchor rect.
+For an anchor on one of these edges, evaluate the point on the last pixel
+inside of the anchor rect. A centered anchor is not on an edge and stays
+where it is.
 ---
- .../treeland-workspace-owns-output/README.md  |  1 +
- .../treeland-workspace-owns-output.c          | 68 +++++++++++++++++++
- .../src/server/protocols/wxdgpopupsurface.cpp |  7 ++
- 3 files changed, 76 insertions(+)
+ tests/protocols/INDEX.md                           |   2 +-
+ .../treeland-workspace-owns-output/README.md       |   2 +
+ .../treeland-workspace-owns-output.c               | 142 +++++++++++++++++++++
+ waylib/src/server/protocols/wxdgpopupsurface.cpp   |  12 ++
+ 4 files changed, 157 insertions(+), 1 deletion(-)
 
+diff --git a/tests/protocols/INDEX.md b/tests/protocols/INDEX.md
+index a7c54ed..66fadb8 100644
+--- a/tests/protocols/INDEX.md
++++ b/tests/protocols/INDEX.md
+@@ -55,7 +55,7 @@ Wayland 线上请求与事件；本文档规定发出请求后，测试必须观
+ | [wine-window-management-unstable-v1](treeland-wine-window-management-unstable-v1/README.md) | P / E | 真实 wrapper 的位置与置顶层同步 |
+ | [wine-window-state-unstable-v1](treeland-wine-window-state-unstable-v1/README.md) | P / E | 真实 wrapper 的最小化、attention 与可见性同步 |
+ | [window-transition-unstable-v1](treeland-window-transition-unstable-v1/README.md) | P / I / E | transition rect 进入生产 pending 集合、同 token 覆盖发一次 `closed`、旧 rect 析构不误删新 rect、销毁回收；map 前激活把**未 map** 的目标 arm 成 40×40 带 source surface（同 token 消费、他 token 不受影响），并跟随几何更新、0×0 禁用/重启用、source 清空/重设；激活迟到与无 originating surface 各发一次 `closed`；`invalid_geometry` / `invalid_surface` 协议错误 |
+-| [workspace owns-output](treeland-workspace-owns-output/README.md) | E | 双 output 下真实 wrapper 的 `ownsOutput()` 选择：完全落屏跟随所在输出、对半保持当前、多数跟随面积更大的输出、移出后仍有启用输出 |
++| [workspace owns-output](treeland-workspace-owns-output/README.md) | E | 双 output 下真实 wrapper 的 `ownsOutput()` 选择：完全落屏跟随所在输出、对半保持当前、多数跟随面积更大的输出、移出后仍有启用输出；紧贴输出边缘或锚点居中的 `xdg_popup` 与子菜单约束到正确的输出 |
+ | [drm (`wl_drm`)](drm/README.md) | P / V（GPU 条件） | wlroots native global、GBM DMA-BUF 与真实纹理 readback |
+ | [input-method-unstable-v2](input-method-unstable-v2/README.md) | P / E | text-input 编辑回传、重启后单次激活和两个对象顺序激活、disabled 期间创建的 popup 可复用、popup grab 按键路由、候选窗跟随零宽光标及跨屏移动、跨容器及嵌套子窗口堆叠 |
+ | [virtual-keyboard-unstable-v1](virtual-keyboard-unstable-v1/README.md) | P / E | 有效 keymap 的真实 seat 与 shortcut 链路 |
 diff --git a/tests/protocols/treeland-workspace-owns-output/README.md b/tests/protocols/treeland-workspace-owns-output/README.md
-index 333593a..49b390c 100644
+index 333593a..be4ba86 100644
 --- a/tests/protocols/treeland-workspace-owns-output/README.md
 +++ b/tests/protocols/treeland-workspace-owns-output/README.md
-@@ -14,6 +14,7 @@
+@@ -14,6 +14,8 @@
  | 双输出 fixture | 创建并映射 toplevel | 两个 output 都有几何；真实 `SurfaceWrapper` 被捕获 | P |
  | 完全落在第一个输出 | 把 wrapper 移到第一个输出内并触发几何变化 | `ownsOutput()` 为第一个输出 | E |
  | 恰好对半跨屏 | wrapper 一半压第一个输出、一半压第二个 | `ownsOutput()` 保持当前（第一个）输出，不来回跳 | E |
-+| 紧贴输出边缘的 `xdg_popup` | 窗口与按钮的右边缘恰好等于输出 0 的右边缘（如最大化窗口），以按钮右侧为锚点打开菜单与子菜单 | 菜单保持在输出 0 且右对齐，子菜单翻转到左侧；`ownsOutput()` 均为输出 0（回归：锚点矩形的右边缘被当成输出 1 的第一列，菜单跑到输出 1） | E |
++| 紧贴输出边缘的 `xdg_popup` | 窗口与按钮的右边缘恰好等于输出 0 的右边缘（如最大化窗口），以按钮右侧为锚点打开菜单，再以该菜单为父级打开子菜单 | 菜单保持在输出 0 且右对齐，子菜单翻转到左侧；`ownsOutput()` 均为输出 0（回归：锚点矩形的右边缘被当成输出 1 的第一列，菜单跑到输出 1） | E |
++| 锚点居中的 `xdg_popup` | 窗口跨输出 0/1，锚点矩形的中点恰好是输出 1 的第一列，以底边中点为锚点打开 | 弹窗约束在输出 1，`ownsOutput()` 为输出 1（中点不因右/下边缘的处理而偏移一个像素） | E |
  | 跨屏窗口副屏侧 `xdg_popup` 与跨屏 `reposition` | 窗口跨输出 0/1 且归属输出 0 时，先用 `set_offset` 在输出 1 一侧打开 `xdg_popup`，再经 `xdg_popup.reposition` 依次切回输出 0 与输出 1 | 首次弹出保持在输出 1（不被拉回输出 0）且 `ownsOutput()` 为输出 1；两次跨屏 `reposition` 后几何与 `ownsOutput()` 均同步切换到目标输出 | E |
  | 大面积在第二个输出 | wrapper 仍有部分压在第一个输出，但第二个输出面积更大 | `ownsOutput()` 跟随面积更大的第二个输出（回归：旧实现会留在第一个输出） | E |
  | 完全移出所有输出 | wrapper 移到输出之外 | 仍有可用的启用输出持有窗口，`ownsOutput()` 不为空 | E |
 diff --git a/tests/protocols/treeland-workspace-owns-output/treeland-workspace-owns-output.c b/tests/protocols/treeland-workspace-owns-output/treeland-workspace-owns-output.c
-index 44944b7..7dec2fd 100644
+index 44944b7..679a28a 100644
 --- a/tests/protocols/treeland-workspace-owns-output/treeland-workspace-owns-output.c
 +++ b/tests/protocols/treeland-workspace-owns-output/treeland-workspace-owns-output.c
-@@ -235,6 +235,68 @@ cleanup:
+@@ -235,6 +235,140 @@ cleanup:
      return failed;
  }
  
-+/* The window ends exactly where output 0 ends, like a maximized one, and so does
-+ * the button that opens the popup. The right edge of the button is the first
-+ * column of output 1, but the popup belongs to output 0. */
++struct test_popup {
++    struct wl_surface *surface;
++    struct xdg_surface *xdg;
++    struct xdg_popup *popup;
++    struct wl_buffer *buffer;
++    struct popup_surface_events xdg_ev;
++    struct popup_events pop_ev;
++};
++
++struct popup_case {
++    const char *what;
++    int anchor_x, anchor_y, anchor_width, anchor_height;
++    enum xdg_positioner_anchor anchor;
++    enum xdg_positioner_gravity gravity;
++    int expected_x; /* relative to the parent */
++    int expected_owns;
++};
++
++/* Opens and maps a 200x160 popup and checks where the compositor put it. */
++static int open_popup(struct client_connection *conn, struct xdg_toplevel_client *tc,
++                      struct xdg_wm_base *wm_base, struct xdg_surface *parent,
++                      const struct popup_case *pc, struct test_popup *p)
++{
++    struct workspace_owns_output_popup_state ps = { 0 };
++    struct xdg_positioner *pos = make_popup_positioner(wm_base, 0, 0, 0, 0);
++    if (!pos)
++        return 1;
++    xdg_positioner_set_anchor_rect(pos, pc->anchor_x, pc->anchor_y,
++                                   pc->anchor_width, pc->anchor_height);
++    xdg_positioner_set_anchor(pos, pc->anchor);
++    xdg_positioner_set_gravity(pos, pc->gravity);
++
++    p->surface = wl_compositor_create_surface(tc->compositor);
++    p->xdg = xdg_wm_base_get_xdg_surface(wm_base, p->surface);
++    p->popup = xdg_surface_get_popup(p->xdg, parent, pos);
++    xdg_positioner_destroy(pos);
++    xdg_surface_add_listener(p->xdg, &popup_xdg_cb, &p->xdg_ev);
++    xdg_popup_add_listener(p->popup, &popup_cb, &p->pop_ev);
++    wl_surface_commit(p->surface);
++    if (wl_display_roundtrip(conn->display) < 0 || !p->pop_ev.configure) {
++        TEST_ERROR("workspace-owns-output: %s got no configure\n", pc->what);
++        return 1;
++    }
++
++    p->buffer = create_popup_buffer(tc->shm, 200, 160);
++    if (!p->buffer)
++        return 1;
++    xdg_surface_ack_configure(p->xdg, p->xdg_ev.serial);
++    wl_surface_attach(p->surface, p->buffer, 0, 0);
++    wl_surface_damage(p->surface, 0, 0, 200, 160);
++    wl_surface_commit(p->surface);
++    if (wl_display_roundtrip(conn->display) < 0
++        || !invoke_on_server_thread(workspace_owns_output_read_popup, &ps)
++        || !ps.valid || ps.owns != pc->expected_owns || p->pop_ev.x != pc->expected_x) {
++        TEST_ERROR("workspace-owns-output: %s: valid=%d owns=%d cfg.x=%d "
++                   "(expected owns=%d cfg.x=%d)\n",
++                   pc->what, ps.valid, ps.owns, p->pop_ev.x,
++                   pc->expected_owns, pc->expected_x);
++        return 1;
++    }
++    return 0;
++}
++
++static void close_popup(struct client_connection *conn, struct test_popup *p)
++{
++    if (p->popup)
++        xdg_popup_destroy(p->popup);
++    if (p->xdg)
++        xdg_surface_destroy(p->xdg);
++    if (p->buffer)
++        wl_buffer_destroy(p->buffer);
++    if (p->surface)
++        wl_surface_destroy(p->surface);
++    (void)wl_display_roundtrip(conn->display);
++}
++
++/* The window ends exactly where output 0 ends, like a maximized one, and so do
++ * the button that opens the menu and the menu itself. */
 +static int test_popup_at_output_edge(struct client_connection *conn,
 +                                     struct xdg_toplevel_client *tc,
 +                                     int content_width)
 +{
-+    static const struct {
-+        const char *what;
-+        enum xdg_positioner_anchor anchor;
-+        enum xdg_positioner_gravity gravity;
-+        int from_right; /* expected left edge, from the right edge of the window */
-+    } cases[] = {
-+        /* Drop-down menu, aligned with the right edge of its button. */
-+        { "menu", XDG_POSITIONER_ANCHOR_BOTTOM_RIGHT, XDG_POSITIONER_GRAVITY_BOTTOM_LEFT, 200 },
-+        /* Submenu, which has to flip to the left side of its item. */
-+        { "submenu", XDG_POSITIONER_ANCHOR_TOP_RIGHT, XDG_POSITIONER_GRAVITY_BOTTOM_RIGHT, 240 },
++    const struct popup_case menu_case = {
++        "menu at the output edge", content_width - 40, 40, 40, 30,
++        XDG_POSITIONER_ANCHOR_BOTTOM_RIGHT, XDG_POSITIONER_GRAVITY_BOTTOM_LEFT,
++        content_width - 200, 0,
 +    };
-+    int failed = 0;
++    /* Has no room on the right of its item and flips to the left. */
++    const struct popup_case submenu_case = {
++        "submenu at the output edge", 0, 40, 200, 30,
++        XDG_POSITIONER_ANCHOR_TOP_RIGHT, XDG_POSITIONER_GRAVITY_BOTTOM_RIGHT,
++        -200, 0,
++    };
++    struct test_popup menu = { 0 };
++    struct test_popup submenu = { 0 };
 +    struct xdg_wm_base *wm_base = client_bind(conn, "xdg_wm_base", &xdg_wm_base_interface, 3);
 +    if (!wm_base) {
 +        TEST_ERROR("workspace-owns-output: missing xdg_wm_base v3 for edge popup test\n");
 +        return 1;
 +    }
 +
-+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i) {
-+        struct popup_surface_events xdg_ev = { 0 };
-+        struct popup_events pop_ev = { 0 };
-+        struct workspace_owns_output_popup_state ps = { 0 };
-+        struct xdg_positioner *pos = make_popup_positioner(wm_base, 0, 0, 0, 0);
-+        xdg_positioner_set_anchor_rect(pos, content_width - 40, 40, 40, 30);
-+        xdg_positioner_set_anchor(pos, cases[i].anchor);
-+        xdg_positioner_set_gravity(pos, cases[i].gravity);
++    int failed = open_popup(conn, tc, wm_base, tc->xdg_surface, &menu_case, &menu);
++    if (menu.buffer) {
++        failed |= open_popup(conn, tc, wm_base, menu.xdg, &submenu_case, &submenu);
++        close_popup(conn, &submenu);
++    }
++    close_popup(conn, &menu);
++    xdg_wm_base_destroy(wm_base);
++    return failed;
++}
 +
-+        struct wl_surface *surface = wl_compositor_create_surface(tc->compositor);
-+        struct xdg_surface *xdg = xdg_wm_base_get_xdg_surface(wm_base, surface);
-+        struct xdg_popup *popup = xdg_surface_get_popup(xdg, tc->xdg_surface, pos);
-+        xdg_surface_add_listener(xdg, &popup_xdg_cb, &xdg_ev);
-+        xdg_popup_add_listener(popup, &popup_cb, &pop_ev);
-+        wl_surface_commit(surface);
-+
-+        const int expected_x = content_width - cases[i].from_right;
-+        if (wl_display_roundtrip(conn->display) < 0 || !pop_ev.configure
-+            || !invoke_on_server_thread(workspace_owns_output_read_popup, &ps)
-+            || !ps.valid || ps.owns != 0 || pop_ev.x != expected_x) {
-+            TEST_ERROR("workspace-owns-output: %s at the output edge: valid=%d owns=%d "
-+                       "cfg.x=%d (expected owns=0 cfg.x=%d)\n",
-+                       cases[i].what, ps.valid, ps.owns, pop_ev.x, expected_x);
-+            failed = 1;
-+        }
-+
-+        xdg_positioner_destroy(pos);
-+        xdg_popup_destroy(popup);
-+        xdg_surface_destroy(xdg);
-+        wl_surface_destroy(surface);
-+        (void)wl_display_roundtrip(conn->display);
++/* The middle of the anchor rect is the first column of output 1. */
++static int test_centered_popup_at_output_edge(struct client_connection *conn,
++                                              struct xdg_toplevel_client *tc,
++                                              int edge_x)
++{
++    const struct popup_case centered_case = {
++        "centered popup at the output edge", edge_x - 20, 40, 40, 30,
++        XDG_POSITIONER_ANCHOR_BOTTOM, XDG_POSITIONER_GRAVITY_BOTTOM,
++        edge_x, 1,
++    };
++    struct test_popup popup = { 0 };
++    struct xdg_wm_base *wm_base = client_bind(conn, "xdg_wm_base", &xdg_wm_base_interface, 3);
++    if (!wm_base) {
++        TEST_ERROR("workspace-owns-output: missing xdg_wm_base v3 for centered popup test\n");
++        return 1;
 +    }
 +
++    const int failed = open_popup(conn, tc, wm_base, tc->xdg_surface, &centered_case, &popup);
++    close_popup(conn, &popup);
 +    xdg_wm_base_destroy(wm_base);
 +    return failed;
 +}
@@ -104,7 +193,7 @@ index 44944b7..7dec2fd 100644
  static int apply(struct workspace_owns_output_state *state)
  {
      if (!invoke_on_server_thread(workspace_owns_output_apply, state)) {
-@@ -306,6 +368,12 @@ int protocol_test_run(const char *socket_name)
+@@ -306,6 +440,12 @@ int protocol_test_run(const char *socket_name)
      st.y = first.y + 100;
      failed |= expect_owner(&st, 0, "window fully inside the first output");
  
@@ -117,20 +206,34 @@ index 44944b7..7dec2fd 100644
      /* Split exactly in half: the current owner must be kept. */
      st.x = first.x + first.width - window_width / 2;
      st.y = first.y + (first.height - window_height) / 2;
+@@ -315,6 +455,8 @@ int protocol_test_run(const char *socket_name)
+      * popup anchored on the output 1 side must constrain to and own output 1,
+      * and migrate ownsOutput cleanly across cross-output repositions. */
+     failed |= test_cross_output_popup(&conn, &tc, &st);
++    failed |= test_centered_popup_at_output_edge(&conn, &tc,
++                                                 second.x - st.geometry_x);
+ 
+     /* Majority on the second output while still intersecting the first: the
+      * window must follow the larger area, not stay on the previous output. */
 diff --git a/waylib/src/server/protocols/wxdgpopupsurface.cpp b/waylib/src/server/protocols/wxdgpopupsurface.cpp
-index 277a865..29820e4 100644
+index 277a865..146f624 100644
 --- a/waylib/src/server/protocols/wxdgpopupsurface.cpp
 +++ b/waylib/src/server/protocols/wxdgpopupsurface.cpp
-@@ -199,6 +199,13 @@ QPointF WXdgPopupSurface::getToplevelAnchorPoint() const
+@@ -199,6 +199,18 @@ QPointF WXdgPopupSurface::getToplevelAnchorPoint() const
      // no-op and anchorBox.{x,y} equals the canonical anchor + offset point.
      wlr_xdg_positioner_rules anchorRules = handle()->scheduled.rules;
      anchorRules.size = { 0, 0 };
-+    // The right and bottom edges of the anchor rect are exclusive. Without
-+    // this a button that ends at the edge of its output is anchored on the
-+    // first pixel of the output next to it.
-+    if (anchorRules.anchor_rect.width > 0)
++    // The right and bottom edges of the anchor rect are exclusive.
++    const auto anchor = anchorRules.anchor;
++    if ((anchor == XDG_POSITIONER_ANCHOR_RIGHT
++         || anchor == XDG_POSITIONER_ANCHOR_TOP_RIGHT
++         || anchor == XDG_POSITIONER_ANCHOR_BOTTOM_RIGHT)
++        && anchorRules.anchor_rect.width > 0)
 +        --anchorRules.anchor_rect.width;
-+    if (anchorRules.anchor_rect.height > 0)
++    if ((anchor == XDG_POSITIONER_ANCHOR_BOTTOM
++         || anchor == XDG_POSITIONER_ANCHOR_BOTTOM_LEFT
++         || anchor == XDG_POSITIONER_ANCHOR_BOTTOM_RIGHT)
++        && anchorRules.anchor_rect.height > 0)
 +        --anchorRules.anchor_rect.height;
      wlr_box anchorBox {};
      wlr_xdg_positioner_rules_get_geometry(&anchorRules, &anchorBox);

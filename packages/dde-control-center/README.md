@@ -6,7 +6,7 @@ and how to build them.
 
 ## Aurora Silicon DDE changes
 
-Packaged as `dde-control-center 6.3.2-2.aurora11`. Display page: the Main Screen selector, the Identify labels and readable monitor names. Accounts page: fingerprint enrollment in a Treeland session. About page: the name, edition, logo and site that a remix of Fedora has in `os-release`, and Treeland as the graphics platform. Personalization page: no "More Wallpapers" button where the app store it opens is missing.
+Packaged as `dde-control-center 6.3.2-2.aurora12`. Display page: the Main Screen selector, the Identify labels and readable monitor names. Accounts page: fingerprint enrollment in a Treeland session. About page: the name, edition, logo and site that a remix of Fedora has in `os-release`, and Treeland as the graphics platform. Personalization page: no "More Wallpapers" button where the app store it opens is missing.
 
 The fingerprint page talks to [`dde-fprintd-bridge`](../dde-fprintd-bridge/README.md); without it the page stays hidden.
 

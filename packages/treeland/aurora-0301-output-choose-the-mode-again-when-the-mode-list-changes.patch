@@ -4,12 +4,12 @@ Subject: [PATCH] output: choose the mode again when the mode list of an output
  changes
 
 An output of the DRM backend can get another mode list while it stays
-connected. dde-wlroots then sends request_state with the new preferred
-mode, and OutputManager committed that request as it was: right for a
-nested output, which only ever asks for the size of its window, but not for
-a screen. It would drop a resolution chosen by the user, skip the windows,
-the other outputs and the saved settings, and fail on a screen that is
-powered off.
+connected. dde-wlroots then sends request_state, with the new preferred
+mode if the default changed, and OutputManager committed that request as it
+was: right for a nested output, which only ever asks for the size of its
+window, but not for a screen. It would drop a resolution chosen by the user,
+skip the windows, the other outputs and the saved settings, and fail on a
+screen that is powered off.
 
 For an output with a list of modes, take the request as news about the list
 and choose the mode here:
@@ -30,23 +30,23 @@ placed again after that. No client sends a new arrangement along with it, so
 the outputs right of and below the changed edge move with it, and a saved
 state gets the new mode and positions. A change that comes while another one
 is in flight waits for it, and an output that is powered off gets the new
-mode when it is powered on.
+mode when it is powered on. When the output refuses the mode, its old
+geometry is restored and the change is tried again with the next change of
+the configuration.
 
 Clients of wlr-output-management get the new list in any case.
 ---
  src/output/output.cpp                      |   4 +-
  src/output/output.h                        |   3 +-
- src/output/outputmanager.cpp               | 190 +++++++++-
- src/output/outputmanager.h                 |  26 ++
+ src/output/outputmanager.cpp               | 222 +++++++++++++++-
+ src/output/outputmanager.h                 |  30 +++
  tests/CMakeLists.txt                       |   1 +
  tests/test_output_mode_list/CMakeLists.txt |  12 +
- tests/test_output_mode_list/main.cpp       | 382 +++++++++++++++++++++
- 7 files changed, 613 insertions(+), 5 deletions(-)
- create mode 100644 tests/test_output_mode_list/CMakeLists.txt
- create mode 100644 tests/test_output_mode_list/main.cpp
+ tests/test_output_mode_list/main.cpp       | 408 +++++++++++++++++++++++++++++
+ 7 files changed, 670 insertions(+), 10 deletions(-)
 
 diff --git a/src/output/output.cpp b/src/output/output.cpp
-index a633f11..2d1e0a0 100644
+index 92e64eb..9044e38 100644
 --- a/src/output/output.cpp
 +++ b/src/output/output.cpp
 @@ -683,7 +683,7 @@ void Output::deactivate()
@@ -68,7 +68,7 @@ index a633f11..2d1e0a0 100644
          qCWarning(lcTlOutput) << "Failed to power" << (on ? "on" : "off")
                                << "output" << native->name();
 diff --git a/src/output/output.h b/src/output/output.h
-index a78bf47..b05ad0e 100644
+index e31b9ee..759ad73 100644
 --- a/src/output/output.h
 +++ b/src/output/output.h
 @@ -129,7 +129,8 @@ public:
@@ -82,7 +82,7 @@ index a78bf47..b05ad0e 100644
      void addSurface(SurfaceWrapper *surface) override;
      void removeSurface(SurfaceWrapper *surface) override;
 diff --git a/src/output/outputmanager.cpp b/src/output/outputmanager.cpp
-index 791714d..95fa7e4 100644
+index 791714d..2af3ce2 100644
 --- a/src/output/outputmanager.cpp
 +++ b/src/output/outputmanager.cpp
 @@ -97,6 +97,16 @@ wlr_output_mode *closestOutputMode(WAYLIB_SERVER_NAMESPACE::WOutput *output,
@@ -130,7 +130,7 @@ index 791714d..95fa7e4 100644
      output->removeListeners(&m_outputStateListenerOwner);
      auto index = indexOf(output);
      Q_ASSERT(index >= 0);
-@@ -1601,11 +1616,24 @@ void OutputManager::applyMode(Mode mode)
+@@ -1601,18 +1616,209 @@ void OutputManager::applyMode(Mode mode)
  void OutputManager::allowNonDrmOutputAutoChangeMode(
      WAYLIB_SERVER_NAMESPACE::WOutput *output)
  {
@@ -141,25 +141,34 @@ index 791714d..95fa7e4 100644
          &output->handle()->events.request_state,
          this,
 -        [output](wlr_output_event_request_state *newState) {
-+        [this, output](wlr_output_event_request_state *newState) {
-             if (newState->state->committed & WLR_OUTPUT_STATE_MODE) {
-+                // An output with a list of modes (DRM) reports a change of that
-+                // list. The requested mode is only the new preferred one, and
-+                // whether to use it depends on the mode in use.
-+                if (!wl_list_empty(&output->handle()->modes)) {
-+                    m_changedModeLists.insert(output);
-+                    reviewChangedModeLists();
-+                    // Clients need the new list even if the mode stays.
-+                    Q_EMIT configurationChanged();
-+                    return;
-+                }
-                 if (!wlr_output_commit_state(output->handle(), newState->state)) {
-                     qCCritical(lcTlCore, "commit failed on output %s", output->handle()->name);
-                 }
-@@ -1613,6 +1641,162 @@ void OutputManager::allowNonDrmOutputAutoChangeMode(
+-            if (newState->state->committed & WLR_OUTPUT_STATE_MODE) {
+-                if (!wlr_output_commit_state(output->handle(), newState->state)) {
+-                    qCCritical(lcTlCore, "commit failed on output %s", output->handle()->name);
+-                }
+-            }
++        [this, output](wlr_output_event_request_state *event) {
++            handleModeRequest(output, event->state);
          });
  }
  
++void OutputManager::handleModeRequest(WAYLIB_SERVER_NAMESPACE::WOutput *output,
++                                      const wlr_output_state *state)
++{
++    if (!(state->committed & WLR_OUTPUT_STATE_MODE))
++        return;
++
++    // An output with a list of modes (DRM) reports a change of that list.
++    if (!wl_list_empty(&output->handle()->modes)) {
++        m_changedModeLists.insert(output);
++        reviewChangedModeLists();
++        // Clients need the new list even if the mode stays.
++        Q_EMIT configurationChanged();
++        return;
++    }
++    if (!wlr_output_commit_state(output->handle(), state))
++        qCCritical(lcTlCore, "commit failed on output %s", output->handle()->name);
++}
++
 +OutputManager::ModeValues OutputManager::modeValues(const wlr_output_mode *mode)
 +{
 +    return mode ? ModeValues { mode->width, mode->height, mode->refresh } : ModeValues {};
@@ -207,15 +216,25 @@ index 791714d..95fa7e4 100644
 +            extra && (extra->committed & WLR_OUTPUT_STATE_MODE))
 +            continue;
 +
++        const auto oldDefault = m_defaultModes.value(native);
 +        auto *mode = takeModeForChangedList(native);
 +        if (!mode)
 +            continue;
 +        qCInfo(lcTlOutput) << "Mode list of" << native->name() << "changed, switching from"
 +                           << native->size() << "to" << QSize(mode->width, mode->height)
 +                           << "@" << mode->refresh;
-+        if (!stageMode(output, mode))
++        if (!stageMode(output, mode, oldDefault)) {
 +            qCWarning(lcTlOutput) << "Failed to stage the new mode of" << native->name();
++            restoreModeReview(native, oldDefault);
++        }
 +    }
++}
++
++void OutputManager::restoreModeReview(WAYLIB_SERVER_NAMESPACE::WOutput *output,
++                                      const ModeValues &oldDefault)
++{
++    m_defaultModes[output] = oldDefault;
++    m_changedModeLists.insert(output);
 +}
 +
 +OutputManager::LayoutBoxes OutputManager::layoutBoxes() const
@@ -233,7 +252,7 @@ index 791714d..95fa7e4 100644
 +    return boxes;
 +}
 +
-+bool OutputManager::stageMode(Output *output, wlr_output_mode *mode)
++bool OutputManager::stageMode(Output *output, wlr_output_mode *mode, const ModeValues &oldDefault)
 +{
 +    auto *helper = m_renderWindow->getOutputHelper(output->screenViewport());
 +    if (!helper)
@@ -249,11 +268,19 @@ index 791714d..95fa7e4 100644
 +    if (!output->setExtraState(extra))
 +        return false;
 +    helper->scheduleCommitJob([self = QPointer<OutputManager>(this),
-+                               output = QPointer<Output>(output), extra, before, inhibitor](
-+                                  bool ok, WOutputHelper::ExtraState committed,
-+                                  const wlr_output_state *) {
-+        if (ok && self && output && output->output() && committed == extra)
-+            self->finishModeChange(output, before);
++                               output = QPointer<Output>(output), extra, before, oldDefault,
++                               inhibitor](bool ok, WOutputHelper::ExtraState committed,
++                                          const wlr_output_state *) {
++        if (self && output && output->output() && committed == extra) {
++            if (ok) {
++                self->finishModeChange(output, before);
++            } else {
++                // Back to the committed geometry, and try again with the next
++                // change of the configuration.
++                output->applyPendingGeometry();
++                self->restoreModeReview(output->output(), oldDefault);
++            }
++        }
 +        inhibitor->release();
 +    }, WOutputHelper::AfterCommitStage);
 +    output->applyPendingGeometry();
@@ -319,7 +346,7 @@ index 791714d..95fa7e4 100644
  Output *OutputManager::outputAtCursor() const
  {
      const QPoint cursorPosition = QCursor::pos();
-@@ -2127,7 +2311,7 @@ void OutputManager::setPowerMode(wlr_output_power_v1_set_mode_event *event)
+@@ -2127,7 +2333,7 @@ void OutputManager::setPowerMode(wlr_output_power_v1_set_mode_event *event)
          // Powering an output treeland keeps out of the desktop would light a screen
          // nothing renders to, so only a member of the desktop may be woken.
          if (output->isActive())
@@ -329,7 +356,7 @@ index 791714d..95fa7e4 100644
      }
  }
 diff --git a/src/output/outputmanager.h b/src/output/outputmanager.h
-index d3b8d81..770deae 100644
+index d3b8d81..0d733a3 100644
 --- a/src/output/outputmanager.h
 +++ b/src/output/outputmanager.h
 @@ -6,8 +6,10 @@
@@ -343,10 +370,12 @@ index d3b8d81..770deae 100644
  #include <QSet>
  #include <QString>
  #include <QStringList>
-@@ -197,6 +199,26 @@ private:
+@@ -197,6 +199,30 @@ private:
      Output *findOutputByName(const QString &name) const;
      Output *findOutputById(const QString &id) const;
      void allowNonDrmOutputAutoChangeMode(WAYLIB_SERVER_NAMESPACE::WOutput *output);
++    void handleModeRequest(WAYLIB_SERVER_NAMESPACE::WOutput *output,
++                           const wlr_output_state *state);
 +
 +    // An output can change its mode list while it stays connected. These pick
 +    // the mode it uses afterwards, see takeModeForChangedList().
@@ -364,13 +393,15 @@ index d3b8d81..770deae 100644
 +    // The mode OUTPUT has to change to, or null to keep the one it has.
 +    // Settles the pending review of its mode list.
 +    wlr_output_mode *takeModeForChangedList(WAYLIB_SERVER_NAMESPACE::WOutput *output);
-+    bool stageMode(Output *output, wlr_output_mode *mode);
++    // OLDDEFAULT is what restoreModeReview() needs if the output refuses MODE.
++    bool stageMode(Output *output, wlr_output_mode *mode, const ModeValues &oldDefault);
++    void restoreModeReview(WAYLIB_SERVER_NAMESPACE::WOutput *output, const ModeValues &oldDefault);
 +    void finishModeChange(Output *output, const LayoutBoxes &before);
 +    bool powerOn(Output *output);
      void restoreExtensionModeFromConfig();
      void finishInitialOutputScanIfReady();
      Output *findFirstAvailableOutput(Output *excludeOutput) const;
-@@ -231,6 +253,10 @@ private:
+@@ -231,6 +257,10 @@ private:
      QHash<QString, OutputGroupMemberInfo> m_groupMembership;
      QString m_mirrorDelegatedPrimaryId;
      QList<Output *> m_outputs;
@@ -413,10 +444,10 @@ index 0000000..9e2f6c2
 +)
 diff --git a/tests/test_output_mode_list/main.cpp b/tests/test_output_mode_list/main.cpp
 new file mode 100644
-index 0000000..d25886c
+index 0000000..4fe1ed4
 --- /dev/null
 +++ b/tests/test_output_mode_list/main.cpp
-@@ -0,0 +1,382 @@
+@@ -0,0 +1,408 @@
 +// Copyright (C) 2026 UnionTech Software Technology Co., Ltd.
 +// SPDX-License-Identifier: Apache-2.0 OR LGPL-3.0-only OR GPL-2.0-only OR GPL-3.0-only
 +
@@ -440,6 +471,7 @@ index 0000000..d25886c
 +}
 +
 +#include <QHash>
++#include <QScopeGuard>
 +#include <QSignalSpy>
 +#include <QtTest>
 +
@@ -477,6 +509,9 @@ index 0000000..d25886c
 +const wlr_output_impl *g_headlessImpl = nullptr;
 +// The size of the frame that came with the last change of the mode
 +QHash<wlr_output *, QSize> g_firstFrames;
++// While set, commits that change the mode fail
++bool g_refuseModes = false;
++int g_refusedModes = 0;
 +
 +template<typename Function>
 +bool withHeadlessImpl(wlr_output *output, const wlr_output_state *state, Function function)
@@ -588,6 +623,10 @@ index 0000000..d25886c
 +                return withHeadlessImpl(output, state, g_headlessImpl->test);
 +            };
 +            g_impl.commit = [](wlr_output *output, const wlr_output_state *state) {
++                if ((state->committed & WLR_OUTPUT_STATE_MODE) && g_refuseModes) {
++                    ++g_refusedModes;
++                    return false;
++                }
 +                if (state->committed & WLR_OUTPUT_STATE_MODE) {
 +                    const bool frame = state->committed & WLR_OUTPUT_STATE_BUFFER;
 +                    g_firstFrames[output] =
@@ -733,6 +772,24 @@ index 0000000..d25886c
 +        m_manager->wakePoweredOffOutputs();
 +        QVERIFY(m_panel->isEnabled());
 +        QCOMPARE(m_panel.mode(), kShown);
++        QTRY_COMPARE_WITH_TIMEOUT(m_panel->geometry().size(), logicalSize(kShown), 5s);
++    }
++
++    void refusedModeIsTriedAgain()
++    {
++        g_refusedModes = 0;
++        g_refuseModes = true;
++        const auto allow = qScopeGuard([] { g_refuseModes = false; });
++        m_panel.changeModes({ kShown, kShown60, kShared });
++        QTRY_VERIFY_WITH_TIMEOUT(g_refusedModes > 0, 5s);
++        settle();
++        QCOMPARE(m_panel.mode(), kHidden);
++        QCOMPARE(m_panel->geometry().size(), logicalSize(kHidden));
++        QVERIFY2(g_refusedModes < 5, qPrintable(QString::number(g_refusedModes)));
++
++        g_refuseModes = false;
++        Q_EMIT m_manager->configurationChanged();
++        QTRY_COMPARE_WITH_TIMEOUT(m_panel.mode(), kShown, 5s);
 +        QTRY_COMPARE_WITH_TIMEOUT(m_panel->geometry().size(), logicalSize(kShown), 5s);
 +    }
 +

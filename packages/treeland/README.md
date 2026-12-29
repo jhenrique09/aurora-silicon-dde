@@ -6,7 +6,7 @@ and how to build them.
 
 ## Aurora Silicon DDE changes
 
-Packaged as `treeland 0.12.6-4.20261226git.aurora16`. Brightness of a panel that has a backlight and no gamma LUT, with a perceptual curve; corner radius of popups shown again; the Info key; lines around a software cursor; the dock that vanished with a high window opacity; selections lost in Zed while fcitx5 runs; menus that opened on the screen next to a maximized window; a crash when an application updates a cursor that is no longer shown; night light through the color matrix of the CRTC; fingerprint on the lock screen; a mode list that changes in a running session; a transient white point.
+Packaged as `treeland 0.12.6-4.20261226git.aurora17`. Brightness of a panel that has a backlight and no gamma LUT, with a perceptual curve; corner radius of popups shown again; the Info key; lines around a software cursor; the dock that vanished with a high window opacity; selections lost in Zed while fcitx5 runs; menus that opened on the screen next to a maximized window; a crash when an application updates a cursor that is no longer shown; night light through the color matrix of the CRTC; fingerprint on the lock screen; a mode list that changes in a running session; a transient white point.
 
 Build the `ddm` and `dde-wlroots` of this project first: the spec needs `ddm-devel(fingerprint-unlock)` and the `.aurora3` dde-wlroots, which is linked statically.
 
@@ -176,12 +176,12 @@ the reader no longer answered.
 **output: choose the mode again when the mode list of an output changes**
 
 An output of the DRM backend can get another mode list while it stays
-connected. dde-wlroots then sends request_state with the new preferred
-mode, and OutputManager committed that request as it was: right for a
-nested output, which only ever asks for the size of its window, but not for
-a screen. It would drop a resolution chosen by the user, skip the windows,
-the other outputs and the saved settings, and fail on a screen that is
-powered off.
+connected. dde-wlroots then sends request_state, with the new preferred
+mode if the default changed, and OutputManager committed that request as it
+was: right for a nested output, which only ever asks for the size of its
+window, but not for a screen. It would drop a resolution chosen by the user,
+skip the windows, the other outputs and the saved settings, and fail on a
+screen that is powered off.
 
 ### Patch401: [`aurora-0401-output-transient-white-point.patch`](aurora-0401-output-transient-white-point.patch)
 

@@ -5,7 +5,7 @@
 
 Name:           treeland
 Version:        0.12.6
-Release:        4.20261226git%{shortcommit}%{?dist}.aurora16
+Release:        4.20261226git%{shortcommit}%{?dist}.aurora17
 Summary:        Wayland compositor for the Deepin desktop environment
 License:        (Apache-2.0 OR LGPL-3.0-only OR GPL-2.0-only OR GPL-3.0-only) AND MIT AND CC0-1.0
 URL:            https://github.com/Fedora-Remix-DDE/treeland-enhanced
@@ -56,7 +56,7 @@ Patch202:       https://raw.githubusercontent.com/jhenrique09/aurora-silicon-dde
 Patch203:       https://raw.githubusercontent.com/jhenrique09/aurora-silicon-dde/refs/heads/main/packages/treeland/aurora-0102-lockscreen-show-own-texts-for-the-fingerprint-reader.patch
 # aurora-silicon-dde: follow a mode list that changes in a running session, like
 # the one of the internal panel when the notch is hidden or shown. Needs
-# dde-wlroots 0.20.2-16.*.aurora3, which reports the change; it is linked
+# dde-wlroots 0.20.2-16.*.aurora4, which reports the change; it is linked
 # statically. Against an older one this builds but changes nothing.
 Patch301:       https://raw.githubusercontent.com/jhenrique09/aurora-silicon-dde/refs/heads/main/packages/treeland/aurora-0301-output-choose-the-mode-again-when-the-mode-list-changes.patch
 # aurora-silicon-dde: a transient white point next to the color temperature of
@@ -105,7 +105,7 @@ BuildRequires:  cmake(Dtk6SystemSettings)
 BuildRequires:  cmake(DDM) >= 0.5.0
 BuildRequires:  ddm-devel(fingerprint-unlock) >= 2
 BuildRequires:  pkgconfig(dde-wlroots) >= 0.20.2
-BuildRequires:  dde-wlroots-devel >= 0.20.2-16.20261225git48a2276%{?dist}.aurora3
+BuildRequires:  dde-wlroots-devel >= 0.20.2-16.20261225git48a2276%{?dist}.aurora4
 BuildRequires:  cmake(TreelandProtocols) >= 0.9.0
 BuildRequires:  pkgconfig(libseat) >= 0.2.0
 BuildRequires:  pkgconfig(libudev)
@@ -269,6 +269,15 @@ popd
 #   dh_installsystemd --no-start --no-stop-on-upgrade
 
 %changelog
+* Tue Dec 29 2026 aurora-silicon-dde <noreply@invalid> - 0.12.6-4.20261226gitd8e57fe.aurora17
+- Renderer: decide from the fill alone whether a rectangle is opaque, and drop
+  the mark when the fill stops being opaque.
+- Popups: only an anchor on the right or bottom edge is moved inside of its
+  rect. A centered anchor on the border of two screens chose the wrong one.
+- Mode list changes: when the output refuses the new mode, restore the old
+  geometry and try again with the next change of the configuration. Build
+  against dde-wlroots 0.20.2-16.aurora4.
+
 * Tue Dec 29 2026 aurora-silicon-dde <noreply@invalid> - 0.12.6-4.20261226gitd8e57fe.aurora16
 - Dock: the tooltip of an icon in the panel of hidden tray icons is shown above
   the panel. For the icons of the second row it was behind it.

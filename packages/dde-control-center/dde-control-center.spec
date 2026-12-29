@@ -1,6 +1,6 @@
 Name:           dde-control-center
 Version:        6.3.2
-Release:        2%{?dist}.aurora11
+Release:        2%{?dist}.aurora12
 Summary:        Control center for the Deepin desktop environment
 License:        GPL-3.0-or-later
 URL:            https://github.com/linuxdeepin/dde-control-center

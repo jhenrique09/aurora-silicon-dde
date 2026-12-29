@@ -4,7 +4,7 @@
 
 Name:           dde-wlroots
 Version:        0.20.2
-Release:        16.20261225git%{shortcommit}%{?dist}.aurora3
+Release:        16.20261225git%{shortcommit}%{?dist}.aurora4
 Summary:        Static wlroots build for Treeland and Waylib
 License:        MIT AND (Apache-2.0 OR LGPL-3.0-only OR GPL-2.0-only OR GPL-3.0-only)
 URL:            https://github.com/Fedora-Remix-DDE/dde-wlroots-enhanced
@@ -109,6 +109,10 @@ sh test/run-mode-tests.sh %{_vpath_builddir} %{optflags} %{?build_ldflags}
 %{_libdir}/pkgconfig/dde-wlroots.pc
 
 %changelog
+* Tue Dec 29 2026 aurora-silicon-dde <noreply@invalid> - 0.20.2-16.20261225git48a2276.aurora4
+- Report every change of a mode list, keep the modes the compositor added,
+  and ignore set_mode for a mode that was retired.
+
 * Sat Dec 26 2026 aurora-silicon-dde <noreply@invalid> - 0.20.2-16.20261225git48a2276.aurora3
 - Pick up a mode list that changes while the output stays connected: the
   DRM backend brings wlr_output.modes in line with the kernel on every scan

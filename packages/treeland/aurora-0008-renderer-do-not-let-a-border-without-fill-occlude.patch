@@ -16,40 +16,51 @@ follows the window opacity of the user plus 20/255, so the dock vanished
 from an opacity of 92% on and came back below that. With rounded corners
 Qt uses the antialiased material, which is always blended.
 
-Take a rectangle without fill and gradient as not opaque. Losing the
-occlusion of the border itself costs nothing noticeable.
+Decide from the fill alone: a rectangle without one, or with a translucent
+one, is not opaque, whatever the blending flag of its material says. Reset
+the mark in that case too, because an earlier opaque fill may have set it.
 ---
- .../qtquick/scenegraph/wsgbatchrenderer.cpp   | 12 +++++--
- .../unit_tests/test_wsgdamage_visual/main.cpp | 33 +++++++++++++++++++
- 2 files changed, 43 insertions(+), 2 deletions(-)
+ .../server/qtquick/scenegraph/wsgbatchrenderer.cpp | 17 +++----
+ .../unit_tests/test_wsgdamage_visual/main.cpp      | 52 ++++++++++++++++++++++
+ 2 files changed, 61 insertions(+), 8 deletions(-)
 
 diff --git a/waylib/src/server/qtquick/scenegraph/wsgbatchrenderer.cpp b/waylib/src/server/qtquick/scenegraph/wsgbatchrenderer.cpp
-index 4d4a12b..921bb64 100644
+index 4d4a12b..683d953 100644
 --- a/waylib/src/server/qtquick/scenegraph/wsgbatchrenderer.cpp
 +++ b/waylib/src/server/qtquick/scenegraph/wsgbatchrenderer.cpp
-@@ -1489,10 +1489,18 @@ struct Renderer::DamageTree
+@@ -1489,11 +1489,14 @@ struct Renderer::DamageTree
          }
          if (auto *rect = dynamic_cast<QSGBasicInternalRectangleNode*>(sg)) {
              const QColor color = W_PRIVATE_MEMBER(*rect, WSG_QSGBasicInternalRect_m_color{ });
-+            const QGradientStops stops =
-+                W_PRIVATE_MEMBER(*rect, WSG_QSGBasicInternalRect_m_gradient_stops{ });
-+            // Without a fill Qt only generates the border, and turns blending
-+            // off when that is opaque. The material then looks opaque, but the
-+            // inside of the bounding rect is a hole: it must not occlude.
-+            if (color.alpha() == 0 && stops.isEmpty()) {
+-            if (color.alpha() < 255)
+-                return false;
+-            if (!gradientStopsOpaque(
+-                    W_PRIVATE_MEMBER(*rect, WSG_QSGBasicInternalRect_m_gradient_stops{ })))
+-                return false;
++            // Do not fall back to the blending flag: it is off for an opaque
++            // border around a transparent fill.
++            if (color.alpha() < 255
++                || !gradientStopsOpaque(
++                    W_PRIVATE_MEMBER(*rect, WSG_QSGBasicInternalRect_m_gradient_stops{ }))) {
 +                geo->setFullyOpaque(false);
 +                return true;
 +            }
-             if (color.alpha() < 255)
-                 return false;
--            if (!gradientStopsOpaque(
--                    W_PRIVATE_MEMBER(*rect, WSG_QSGBasicInternalRect_m_gradient_stops{ })))
-+            if (!gradientStopsOpaque(stops))
-                 return false;
              const qreal rad = internalRectangleRadius(*rect);
              const QRectF box = geo->boundingRect();
+             const QRectF local(0, 0, box.width(), box.height());
+@@ -1504,9 +1507,7 @@ struct Renderer::DamageTree
+             return true;
+         }
+         if (auto *n = dynamic_cast<QSGRectangleNode*>(sg)) {
+-            if (n->color().alpha() < 255)
+-                return false;
+-            geo->setFullyOpaque(true);
++            geo->setFullyOpaque(n->color().alpha() == 255);
+             return true;
+         }
+         return false;
 diff --git a/waylib/tests/unit_tests/test_wsgdamage_visual/main.cpp b/waylib/tests/unit_tests/test_wsgdamage_visual/main.cpp
-index 68618a5..e2c8b03 100644
+index 68618a5..2002a34 100644
 --- a/waylib/tests/unit_tests/test_wsgdamage_visual/main.cpp
 +++ b/waylib/tests/unit_tests/test_wsgdamage_visual/main.cpp
 @@ -922,6 +922,7 @@ private Q_SLOTS:
@@ -60,7 +71,7 @@ index 68618a5..e2c8b03 100644
      void highlight_viewportRotation_data();
      void highlight_viewportRotation();
      void highlight_viewportScale_data();
-@@ -1780,6 +1781,38 @@ void WSGDamageDebugVisualTest::node_opaqueCover_hidesDamageUnderneath()
+@@ -1780,6 +1781,57 @@ void WSGDamageDebugVisualTest::node_opaqueCover_hidesDamageUnderneath()
      QVERIFY(expectRegionAvoids(snap, outputRect(named("sentinel")), "opaque cover sentinel"));
  }
  
@@ -75,6 +86,7 @@ index 68618a5..e2c8b03 100644
 +    QQmlComponent component(qmlEngine(m_scene));
 +    component.setData("import QtQuick; Item { x: 700; y: 20; z: 1000; width: 80; height: 40;"
 +                      " property alias frameColor: frame.border.color;"
++                      " property alias fillColor: frame.color;"
 +                      " Rectangle { anchors.fill: parent; color: \"#cc3333\"; layer.enabled: true }"
 +                      " Rectangle { id: frame; anchors.fill: parent; color: \"transparent\";"
 +                      " border.width: 1; border.color: \"#80000000\" } }",
@@ -91,6 +103,24 @@ index 68618a5..e2c8b03 100644
 +    // An opaque border turns blending off for the whole rectangle node.
 +    // Culling only uses settled damage data, which a forced draw bypasses.
 +    QVERIFY(content->setProperty("frameColor", QColor(Qt::black)));
++    captureRealDamage();
++    QVERIFY(forceFullFlush());
++    QCOMPARE(captureOrSkip().buffer.pixelColor(inside), QColor("#cc3333"));
++
++    // An opaque fill hides the content. Without it, or with a translucent one,
++    // the rectangle must not stay marked as opaque.
++    QVERIFY(content->setProperty("fillColor", QColor(Qt::blue)));
++    captureRealDamage();
++    QVERIFY(forceFullFlush());
++    QCOMPARE(captureOrSkip().buffer.pixelColor(inside), QColor(Qt::blue));
++
++    QVERIFY(content->setProperty("fillColor", QColor(0, 0, 255, 1)));
++    captureRealDamage();
++    QVERIFY(forceFullFlush());
++    const QColor blended = captureOrSkip().buffer.pixelColor(inside);
++    QVERIFY2(blended.red() > 0xc0, qPrintable(blended.name()));
++
++    QVERIFY(content->setProperty("fillColor", QColor(Qt::transparent)));
 +    captureRealDamage();
 +    QVERIFY(forceFullFlush());
 +    QCOMPARE(captureOrSkip().buffer.pixelColor(inside), QColor("#cc3333"));

@@ -10,34 +10,59 @@ is not always cached. On Apple GPUs (Mesa asahi) it reads at about
 and repeats the previous frame in all the other slots.
 
 The GPU converter that already handles the other modifiers returns the
-same bytes through glReadPixels in 2 and 3 ms. Use it for LINEAR
-buffers too and keep the CPU mapping as the fallback. A device whose
-converter failed is not asked again, so a system without a usable EGL
-pays for one attempt only.
+same bytes through glReadPixels in 2 and 3 ms. On a GPU with a cached
+mapping it may be the slower way, so read the first LINEAR frames of a
+device once in each way and use the faster one from then on. When the
+converter fails, read that frame through the CPU mapping, and give up
+on the converter only after three failures in a row.
 
-In the fallback, copy each row out of the mapping in one go and swap in
-place. On the mapping above that takes 65 ms instead of 275 ms.
+When reading through the mapping, copy each row out of it in one go and
+swap in place. On the mapping above that takes 65 ms instead of 275 ms.
 ---
- src/ext-image-capture/capturepipelineworker.cpp | 55 +++++++++++++++++++------
- src/ext-image-capture/capturepipelineworker.h   |  5 +++
- 2 files changed, 48 insertions(+), 12 deletions(-)
+ src/ext-image-capture/capturepipelineworker.cpp | 90 +++++++++++++++++++++----
+ src/ext-image-capture/capturepipelineworker.h   | 13 ++++
+ 2 files changed, 90 insertions(+), 13 deletions(-)
 
 diff --git a/src/ext-image-capture/capturepipelineworker.cpp b/src/ext-image-capture/capturepipelineworker.cpp
-index b168746..7f61f18 100644
+index b168746..572570f 100644
 --- a/src/ext-image-capture/capturepipelineworker.cpp
 +++ b/src/ext-image-capture/capturepipelineworker.cpp
-@@ -203,6 +203,7 @@ void CapturePipelineWorker::releaseGbmDevices()
+@@ -21,9 +21,12 @@
+ #include <cerrno>
+ #include <climits>
+ #include <cstring>
++#include <limits>
+ 
+ namespace {
+ 
++constexpr int kMaxLinearGpuFailures = 3;
++
+ bool fail(QString *error, const QString &message)
+ {
+     if (error)
+@@ -203,6 +206,7 @@ void CapturePipelineWorker::releaseGbmDevices()
              ::close(it->fd);
      }
      m_gbmDevices.clear();
-+    m_linearGpuReadFailed.clear();
++    m_linearReads.clear();
  }
  
  struct gbm_device *CapturePipelineWorker::gbmDeviceForPath(const QString &devicePath,
-@@ -257,6 +258,18 @@ DmaFrameGpuConverter *CapturePipelineWorker::gpuConverterForPath(const QString &
+@@ -257,6 +261,29 @@ DmaFrameGpuConverter *CapturePipelineWorker::gpuConverterForPath(const QString &
      return it->gpuConverter;
  }
  
++bool CapturePipelineWorker::LinearReadState::useGpu() const
++{
++    if (gpuFailures >= kMaxLinearGpuFailures)
++        return false;
++    if (!gpuReady)
++        return true;
++    if (cpuCost < 0)
++        return false;
++    return gpuCost < 0 || gpuCost <= cpuCost;
++}
++
 +bool CapturePipelineWorker::convertDmaOnGpu(const DmaFrameSourcePtr &source,
 +                                            QByteArray *result, QString *error)
 +{
@@ -53,43 +78,56 @@ index b168746..7f61f18 100644
  QByteArray CapturePipelineWorker::convertDma(const DmaFrameSourcePtr &source,
                                               QString *error, qint64 *elapsedMs)
  {
-@@ -285,6 +298,29 @@ QByteArray CapturePipelineWorker::convertDma(const DmaFrameSourcePtr &source,
+@@ -285,8 +312,42 @@ QByteArray CapturePipelineWorker::convertDma(const DmaFrameSourcePtr &source,
          return {};
      }
  
-+    // A LINEAR buffer can be read through a CPU mapping, but that mapping is
-+    // not always cached. On Apple GPUs (Mesa asahi) it reads at about
-+    // 230 MB/s, which limits a 2560x1440 capture to a few frames per second.
-+    // glReadPixels returns the same pixels through memory the driver picks
-+    // for CPU reads, so ask the GPU converter first and keep the mapping as
-+    // the fallback. A device whose converter failed is not asked again.
++    const bool linear = source->modifier == DRM_FORMAT_MOD_LINEAR;
++    const double pixels = static_cast<double>(source->width) * source->height;
++    // The CPU mapping of a LINEAR buffer is uncached on some GPUs (Mesa asahi)
++    // and then far slower than glReadPixels.
++    LinearReadState linearRead = linear ? m_linearReads.value(source->devicePath)
++                                        : LinearReadState();
 +    QString gpuError;
 +    bool gpuTried = false;
-+    if (source->modifier == DRM_FORMAT_MOD_LINEAR
-+            && !m_linearGpuReadFailed.contains(source->devicePath)) {
++    if (linear && linearRead.useGpu()) {
 +        gpuTried = true;
 +        QByteArray result;
 +        if (convertDmaOnGpu(source, &result, &gpuError)) {
++            if (linearRead.gpuReady && linearRead.gpuCost < 0) {
++                linearRead.gpuCost = timer.nsecsElapsed() / pixels;
++                qCInfo(dsrApp) << "CapturePipelineWorker: LINEAR DMA-BUF read cost on"
++                               << source->devicePath << "in ns per pixel: GPU"
++                               << linearRead.gpuCost << "CPU" << linearRead.cpuCost;
++            }
++            linearRead.gpuReady = true;
++            linearRead.gpuFailures = 0;
++            m_linearReads.insert(source->devicePath, linearRead);
 +            if (elapsedMs)
 +                *elapsedMs = timer.elapsed();
 +            return result;
 +        }
-+        m_linearGpuReadFailed.insert(source->devicePath);
++        ++linearRead.gpuFailures;
++        m_linearReads.insert(source->devicePath, linearRead);
 +        qCWarning(dsrApp) << "CapturePipelineWorker: GPU read-back of LINEAR DMA-BUF failed on"
 +                          << source->devicePath << "- reading through the CPU mapping:"
 +                          << gpuError;
 +    }
 +
      QString cpuError;
-     if (source->modifier == DRM_FORMAT_MOD_LINEAR) {
+-    if (source->modifier == DRM_FORMAT_MOD_LINEAR) {
++    if (linear) {
++        QElapsedTimer cpuTimer;
++        cpuTimer.start();
          gbm_device *device = gbmDeviceForPath(source->devicePath, &cpuError);
-@@ -321,14 +357,14 @@ QByteArray CapturePipelineWorker::convertDma(const DmaFrameSourcePtr &source,
+         if (device) {
+             gbm_import_fd_modifier_data import{};
+@@ -321,18 +382,21 @@ QByteArray CapturePipelineWorker::convertDma(const DmaFrameSourcePtr &source,
                      for (int y = 0; y < outHeight; ++y) {
                          const char *srcRow = src + static_cast<qint64>(y) * mapStride;
                          char *dstRow = dst + static_cast<qint64>(y) * outStride;
-+                        // Copy the row out of the mapping in one go, then
-+                        // swap in place: an uncached mapping is several times
-+                        // slower when it is loaded one pixel at a time.
++                        // Loading single pixels from an uncached mapping is
++                        // several times slower than copying the row first.
 +                        std::memcpy(dstRow, srcRow, outStride);
                          if (isBgrxMemoryFormat(source->format)) {
 -                            const uint32_t *srcPixels =
@@ -103,7 +141,15 @@ index b168746..7f61f18 100644
                          }
                      }
                      gbm_bo_unmap(bo, mapHandle);
-@@ -351,14 +387,9 @@ QByteArray CapturePipelineWorker::convertDma(const DmaFrameSourcePtr &source,
+                     gbm_bo_destroy(bo);
++                    if (linearRead.cpuCost < 0) {
++                        linearRead.cpuCost = cpuTimer.nsecsElapsed() / pixels;
++                        m_linearReads.insert(source->devicePath, linearRead);
++                    }
+                     if (elapsedMs)
+                         *elapsedMs = timer.elapsed();
+                     return result;
+@@ -351,14 +415,14 @@ QByteArray CapturePipelineWorker::convertDma(const DmaFrameSourcePtr &source,
  
      // 非 LINEAR 或 CPU 快速路径不可用时，统一交给 EGL 解 tile/modifier，
      // 再由 glReadPixels 输出紧密 RGBA。数据仍通过 DMA-BUF 传入。
@@ -111,6 +157,11 @@ index b168746..7f61f18 100644
 -    DmaFrameGpuConverter *converter = gpuConverterForPath(source->devicePath, &gpuError);
 -    if (converter) {
 +    if (!gpuTried) {
++        if (linear) {
++            // The mapping cannot be used, so it must not win the comparison.
++            linearRead.cpuCost = std::numeric_limits<double>::infinity();
++            m_linearReads.insert(source->devicePath, linearRead);
++        }
          QByteArray result;
 -        if (converter->convertToRgba(source->fd, source->width, source->height,
 -                                     source->stride, source->offset, source->format,
@@ -121,18 +172,10 @@ index b168746..7f61f18 100644
                  *elapsedMs = timer.elapsed();
              return result;
 diff --git a/src/ext-image-capture/capturepipelineworker.h b/src/ext-image-capture/capturepipelineworker.h
-index cf7d5bf..14bc64a 100644
+index cf7d5bf..0214fa8 100644
 --- a/src/ext-image-capture/capturepipelineworker.h
 +++ b/src/ext-image-capture/capturepipelineworker.h
-@@ -10,6 +10,7 @@
- #include <QMetaType>
- #include <QObject>
- #include <QRect>
-+#include <QSet>
- #include <QSize>
- #include <QString>
- #include <QVector>
-@@ -148,6 +149,8 @@ private:
+@@ -148,6 +148,8 @@ private:
      void ensureCompositor();
      struct gbm_device *gbmDeviceForPath(const QString &devicePath, QString *error);
      DmaFrameGpuConverter *gpuConverterForPath(const QString &devicePath, QString *error);
@@ -141,12 +184,21 @@ index cf7d5bf..14bc64a 100644
      QByteArray convertDma(const DmaFrameSourcePtr &source, QString *error,
                            qint64 *elapsedMs);
      QByteArray convertShm(const ShmFrameSourcePtr &source, QString *error);
-@@ -157,6 +160,8 @@ private:
+@@ -157,6 +159,17 @@ private:
      quint64 m_activeRoundId = 0;
      QElapsedTimer m_roundTimer;
      QHash<QString, GbmDeviceEntry> m_gbmDevices;
-+    // DRM nodes whose GPU converter could not read a LINEAR buffer.
-+    QSet<QString> m_linearGpuReadFailed;
++    // How to read LINEAR buffers of a DRM node: the GPU and the CPU mapping
++    // are both timed once, and the faster one is used from then on.
++    struct LinearReadState
++    {
++        bool useGpu() const;
++        int gpuFailures = 0; // in a row
++        bool gpuReady = false; // the first read also sets the converter up
++        double gpuCost = -1; // ns per pixel, < 0: not measured
++        double cpuCost = -1;
++    };
++    QHash<QString, LinearReadState> m_linearReads;
  };
  
  Q_DECLARE_METATYPE(DmaFrameSourcePtr)
