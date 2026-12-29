@@ -1,0 +1,474 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: aurora-silicon-dde <noreply@invalid>
+Date: Tue, 29 Dec 2026 01:12:00 -0300
+Subject: [PATCH] dock-preview: show tooltips above the popups of the dock
+
+The dock hands its tooltips to the compositor, which draws them in the same
+item as the window previews. That item was put in the layer of the dock,
+below the layer of the popups. The panel with the hidden tray icons is a
+popup, so the tooltip of an icon in it that opens over the panel, like the
+ones of the second row, was behind the panel and could not be read.
+
+Show tooltips in the popup layer, above the popups that are open. A popup
+that opens later, like a menu, still covers the tooltip. Window previews
+stay in the layer of the dock.
+
+QML anchors only reach a parent or a sibling, so the preview can no longer
+be anchored to the dock window itself. It is anchored to an item with the
+geometry of that window instead.
+---
+ src/core/qml/DockPreview.qml                  | 57 +++++++++-----
+ src/desktop/desktopenvironment.cpp            | 18 ++++-
+ src/desktop/desktopenvironment.h              |  3 +
+ .../README.md                                 |  1 +
+ .../setup.cpp                                 | 49 ++++++++++++
+ .../treeland-foreign-toplevel-manager-v3.c    | 75 +++++++++++++++++++
+ .../treeland-foreign-toplevel-manager-v3.h    |  7 ++
+ 7 files changed, 189 insertions(+), 21 deletions(-)
+
+diff --git a/src/core/qml/DockPreview.qml b/src/core/qml/DockPreview.qml
+index 67b08f0..7529c0d 100644
+--- a/src/core/qml/DockPreview.qml
++++ b/src/core/qml/DockPreview.qml
+@@ -565,7 +565,6 @@ Item {
+         }
+ 
+         const wasTooltip = root.requestedPresentation === DockPreview.Presentation.Tooltip;
+-        root.parent = target.parent;
+ 
+         // Keep the slots anchored to the left as much as possible, many
+         // animations rely on it. Only a `dock preview` <-> `tooltip` switch may
+@@ -594,7 +593,6 @@ Item {
+ 
+     function showTooltip(surfaceWrapper, target, pos, direction) {
+         console.info(qLcDockPreview, "start show tooltip: ", surfaceWrapper, target, pos, direction)
+-        root.parent = target.parent;
+         if (root.isShowing
+                 && root.requestedPresentation !== DockPreview.Presentation.Tooltip)
+             root.contentPinToLeft = root.pos?.x - pos?.x >= 0;
+@@ -626,6 +624,25 @@ Item {
+     /* --- model end --- */
+ 
+     /* --- global position begin --- */
++    // Stands in for the target in the anchors below. The popover is not always
++    // in the layer of the target, and anchors only reach a parent or a sibling.
++    Item {
++        id: targetGeometry
++        parent: root.parent
++
++        readonly property rect mapped: {
++            const target = root.target;
++            if (!target?.parent || !parent)
++                return Qt.rect(0, 0, 0, 0);
++            return target.parent.mapToItem(parent, target.x, target.y,
++                                           target.width, target.height);
++        }
++        x: mapped.x
++        y: mapped.y
++        width: mapped.width
++        height: mapped.height
++    }
++
+     implicitWidth: root.targetFrameSize.width
+     implicitHeight: root.targetFrameSize.height
+ 
+@@ -637,11 +654,11 @@ Item {
+         const frameWidth = root.targetFrameSize.width;
+         switch (root.direction) {
+         case ForeignToplevelManagerInterfaceV3.PreviewDirection.left:
+-            return root.target.x + root.pos.x;
++            return targetGeometry.x + root.pos.x;
+         case ForeignToplevelManagerInterfaceV3.PreviewDirection.right:
+-            return root.target.x + root.pos.x - frameWidth;
++            return targetGeometry.x + root.pos.x - frameWidth;
+         default: // bottom / top: the frame's center follows the dock icon
+-            return root.target.x + root.pos.x - frameWidth / 2;
++            return targetGeometry.x + root.pos.x - frameWidth / 2;
+         }
+     }
+     readonly property real unadjustedFrameY: {
+@@ -651,11 +668,11 @@ Item {
+         const frameHeight = root.targetFrameSize.height;
+         switch (root.direction) {
+         case ForeignToplevelManagerInterfaceV3.PreviewDirection.bottom:
+-            return root.target.y + root.pos.y - frameHeight;
++            return targetGeometry.y + root.pos.y - frameHeight;
+         case ForeignToplevelManagerInterfaceV3.PreviewDirection.top:
+-            return root.target.y + root.pos.y;
++            return targetGeometry.y + root.pos.y;
+         default: // left / right: the frame's center follows the dock icon
+-            return root.target.y + root.pos.y - frameHeight / 2;
++            return targetGeometry.y + root.pos.y - frameHeight / 2;
+         }
+     }
+ 
+@@ -695,8 +712,8 @@ Item {
+             when: direction === ForeignToplevelManagerInterfaceV3.PreviewDirection.bottom
+             AnchorChanges {
+                 target: root
+-                anchors.horizontalCenter: root.target?.horizontalCenter
+-                anchors.bottom: root.target?.top
++                anchors.horizontalCenter: targetGeometry.horizontalCenter
++                anchors.bottom: targetGeometry.top
+             }
+             AnchorChanges {
+                 target: surface
+@@ -705,7 +722,7 @@ Item {
+             }
+             PropertyChanges {
+                 target: root
+-                anchors.horizontalCenterOffset: root.pos.x - root.target?.width / 2 + horizontalCenterOffsetAdjust
++                anchors.horizontalCenterOffset: root.pos.x - targetGeometry.width / 2 + horizontalCenterOffsetAdjust
+                 anchors.bottomMargin: -root.pos.y
+                 restoreEntryValues: false
+             }
+@@ -715,8 +732,8 @@ Item {
+             when: direction === ForeignToplevelManagerInterfaceV3.PreviewDirection.left
+             AnchorChanges {
+                 target: root
+-                anchors.verticalCenter: root.target?.verticalCenter
+-                anchors.left: root.target?.left
++                anchors.verticalCenter: targetGeometry.verticalCenter
++                anchors.left: targetGeometry.left
+             }
+             AnchorChanges {
+                 target: surface
+@@ -725,7 +742,7 @@ Item {
+             }
+             PropertyChanges {
+                 target: root
+-                anchors.verticalCenterOffset: root.pos.y - root.target?.height / 2 + verticalCenterOffsetAdjust
++                anchors.verticalCenterOffset: root.pos.y - targetGeometry.height / 2 + verticalCenterOffsetAdjust
+                 anchors.leftMargin: root.pos.x
+                 restoreEntryValues: false
+             }
+@@ -735,8 +752,8 @@ Item {
+             when: direction === ForeignToplevelManagerInterfaceV3.PreviewDirection.top
+             AnchorChanges {
+                 target: root
+-                anchors.horizontalCenter: root.target?.horizontalCenter
+-                anchors.top: root.target?.top
++                anchors.horizontalCenter: targetGeometry.horizontalCenter
++                anchors.top: targetGeometry.top
+             }
+             AnchorChanges {
+                 target: surface
+@@ -745,7 +762,7 @@ Item {
+             }
+             PropertyChanges {
+                 target: root
+-                anchors.horizontalCenterOffset: root.pos.x - root.target?.width / 2 + horizontalCenterOffsetAdjust
++                anchors.horizontalCenterOffset: root.pos.x - targetGeometry.width / 2 + horizontalCenterOffsetAdjust
+                 anchors.topMargin: root.pos.y
+                 restoreEntryValues: false
+             }
+@@ -755,8 +772,8 @@ Item {
+             when: direction === ForeignToplevelManagerInterfaceV3.PreviewDirection.right
+             AnchorChanges {
+                 target: root
+-                anchors.verticalCenter: root.target?.verticalCenter
+-                anchors.right: root.target?.left
++                anchors.verticalCenter: targetGeometry.verticalCenter
++                anchors.right: targetGeometry.left
+             }
+             AnchorChanges {
+                 target: surface
+@@ -765,7 +782,7 @@ Item {
+             }
+             PropertyChanges {
+                 target: root
+-                anchors.verticalCenterOffset: root.pos.y - root.target?.height / 2 + verticalCenterOffsetAdjust
++                anchors.verticalCenterOffset: root.pos.y - targetGeometry.height / 2 + verticalCenterOffsetAdjust
+                 anchors.rightMargin: -root.pos.x
+                 restoreEntryValues: false
+             }
+diff --git a/src/desktop/desktopenvironment.cpp b/src/desktop/desktopenvironment.cpp
+index 0606de6..101b094 100644
+--- a/src/desktop/desktopenvironment.cpp
++++ b/src/desktop/desktopenvironment.cpp
+@@ -86,7 +86,8 @@ void DesktopEnvironment::attachWindowManagement(ForeignToplevelManagerInterfaceV
+     Q_ASSERT(!m_windowManagement && manager);
+     m_windowManagement = manager;
+     // Views are permanently wired to this desktop's models and protocol.
+-    m_dockPreview = m_runtime->qmlEngine()->createDockPreview(m_viewRoot, this);
++    m_dockPreviewHost = new QQuickItem(m_viewRoot);
++    m_dockPreview = m_runtime->qmlEngine()->createDockPreview(m_dockPreviewHost, this);
+     connect(manager, &ForeignToplevelManagerInterfaceV3::requestDockClose,
+             this, &DesktopEnvironment::closeDockPreview);
+     connect(manager, &ForeignToplevelManagerInterfaceV3::requestDockPreview,
+@@ -135,6 +136,16 @@ void DesktopEnvironment::closeDockPreview()
+         QMetaObject::invokeMethod(m_dockPreview, "close");
+ }
+ 
++void DesktopEnvironment::raiseDockPreview(QQuickItem *layer)
++{
++    if (!layer)
++        return;
++    m_dockPreviewHost->setParentItem(layer);
++    auto *top = layer->childItems().constLast();
++    if (top != m_dockPreviewHost)
++        m_dockPreviewHost->stackAfter(top);
++}
++
+ void DesktopEnvironment::showDockPreview(std::vector<SurfaceWrapper *> surfaces, WSurface *target,
+                                         QPoint position, ForeignToplevelManagerInterfaceV3::PreviewDirection direction,
+                                         ForeignToplevelManagerInterfaceV3::PreviewLayout layout)
+@@ -142,6 +153,7 @@ void DesktopEnvironment::showDockPreview(std::vector<SurfaceWrapper *> surfaces,
+     auto *window = m_runtime->rootContainer()->getSurface(target);
+     if (!m_surfaces->hasObject(window))
+         return;
++    raiseDockPreview(window->parentItem());
+     QMetaObject::invokeMethod(m_dockPreview, "show", QVariant::fromValue(surfaces),
+         QVariant::fromValue(window), QVariant::fromValue(position), QVariant::fromValue(direction),
+         QVariant::fromValue(layout == ForeignToplevelManagerInterfaceV3::PreviewLayout::list));
+@@ -153,6 +165,10 @@ void DesktopEnvironment::showDockTooltip(WSurface *surface, WSurface *target, QP
+     auto *window = m_runtime->rootContainer()->getSurface(target);
+     if (!m_surfaces->hasObject(window))
+         return;
++    // The tooltip can belong to an icon in a popup of the dock, like the panel
++    // of hidden tray icons, so it goes above the popups that are open. A popup
++    // that opens later, like a menu, covers it.
++    raiseDockPreview(m_runtime->shellHandler()->popupContainer());
+     QMetaObject::invokeMethod(m_dockPreview, "showTooltip", QVariant::fromValue(surface),
+         QVariant::fromValue(window), QVariant::fromValue(position), QVariant::fromValue(direction));
+ }
+diff --git a/src/desktop/desktopenvironment.h b/src/desktop/desktopenvironment.h
+index ffa6506..0f137a3 100644
+--- a/src/desktop/desktopenvironment.h
++++ b/src/desktop/desktopenvironment.h
+@@ -84,6 +84,7 @@ Q_SIGNALS:
+ private:
+     void updateActivatedWindow();
+     void closeDockPreview();
++    void raiseDockPreview(QQuickItem *layer);
+     void showDockPreview(std::vector<SurfaceWrapper *> surfaces,
+                          WAYLIB_SERVER_NAMESPACE::WSurface *target, QPoint position,
+                          ForeignToplevelManagerInterfaceV3::PreviewDirection direction,
+@@ -103,6 +104,8 @@ private:
+     SessionOutputManager *m_outputs = nullptr;
+     QPointer<ForeignToplevelManagerInterfaceV3> m_windowManagement;
+     QPointer<QQuickItem> m_viewRoot;
++    // Carries the dock preview from one layer to another.
++    QPointer<QQuickItem> m_dockPreviewHost;
+     QPointer<QQuickItem> m_dockPreview;
+     QPointer<SurfaceWrapper> m_activatedWindow;
+ };
+diff --git a/tests/protocols/treeland-foreign-toplevel-manager-v3/README.md b/tests/protocols/treeland-foreign-toplevel-manager-v3/README.md
+index 74cf02b..0efa429 100644
+--- a/tests/protocols/treeland-foreign-toplevel-manager-v3/README.md
++++ b/tests/protocols/treeland-foreign-toplevel-manager-v3/README.md
+@@ -12,6 +12,7 @@
+ | --- | --- | --- |
+ | toplevel 发现 | map xdg-toplevel | `ShellHandler` 创建 workspace `SurfaceWrapper`，manager 恰好发送一个带 identifier 的 foreign handle |
+ | Dock preview | 对该 identifier 发 `show(10,20,BOTTOM)`、`show_list(30,40,LEFT)`、未知 identifier、`show_tooltip_surface`（无内容、换 surface、同 surface 换位置）、context close | 生产 preview/tooltip/close 回调收到预期参数；`show` 报 thumbnail 布局、`show_list` 报 list 布局；未知 identifier 产生空 surface 列表而非协议错误；tooltip 回调收到客户端 surface 及其已提交的尺寸；无内容的 show 不产生回调 |
++| Tooltip 层级 | 已有 popup 打开时发 `show_tooltip_surface`，随后再打开一个 popup，最后发 `show` | tooltip 位于 popup 层且在已打开的 popup 之上，位置仍相对 context 的窗口；之后打开的 popup 盖住 tooltip；`show` 的 preview 回到该窗口所在的层，指针进入时 context 收到 `enter` |
+ | 最小化与关闭 | 对 handle 发 `set_minimized`、`unset_minimized`、`close` | 真实 wrapper 的 minimized 状态变化；xdg client 收到 close |
+ | 最大化 | 对 handle 发 `set_maximized`、`unset_maximized` | 同一真实 `SurfaceWrapper` 进入、退出 `Maximized` 状态 |
+ | 全屏 | 对 handle 发 `set_fullscreen(NULL)`、`unset_fullscreen` | 同一真实 `SurfaceWrapper` 进入、退出 `Fullscreen` 状态 |
+diff --git a/tests/protocols/treeland-foreign-toplevel-manager-v3/setup.cpp b/tests/protocols/treeland-foreign-toplevel-manager-v3/setup.cpp
+index 8bca46a..8e6a373 100644
+--- a/tests/protocols/treeland-foreign-toplevel-manager-v3/setup.cpp
++++ b/tests/protocols/treeland-foreign-toplevel-manager-v3/setup.cpp
+@@ -5,6 +5,7 @@
+ #include "modules/foreign-toplevel/foreigntoplevelmanagerv3.h"
+ #include "server-bridge.h"
+ #include "core/waylandserver.h"
++#include "surface/surfacecontainer.h"
+ #include "surface/surfacewrapper.h"
+ #include "treeland-foreign-toplevel-manager-v3.h"
+ #include "workspace/workspace.h"
+@@ -22,6 +23,37 @@ namespace {
+ ForeignToplevelManagerInterfaceV3 *g_manager = nullptr;
+ SurfaceWrapper *g_wrapper = nullptr;
+ struct ftm_server_state g_state {};
++
++QQuickItem *find_popover(QQuickItem *item)
++{
++    if (item->property("requestedPresentation").isValid())
++        return item;
++    const auto children = item->childItems();
++    for (auto *child : children) {
++        if (auto *found = find_popover(child))
++            return found;
++    }
++    return nullptr;
++}
++
++void read_popover_state()
++{
++    auto *server = WaylandServer::instance();
++    auto *popups = server->shellHandler()->popupContainer();
++    auto *popover = find_popover(server->rootSurfaceContainer());
++    g_state.popover_shown = popover && popover->property("isShowing").toBool() ? 1 : 0;
++    if (!popover || !g_wrapper)
++        return;
++    const auto open = popups->childItems();
++    g_state.popover_in_popup_layer = popups->isAncestorOf(popover) ? 1 : 0;
++    g_state.popover_above_popups = !open.isEmpty()
++        && (open.last() == popover || open.last()->isAncestorOf(popover)) ? 1 : 0;
++    g_state.popover_in_window_layer = g_wrapper->parentItem()
++        && g_wrapper->parentItem()->isAncestorOf(popover) ? 1 : 0;
++    const QRectF rect = popover->mapRectToItem(g_wrapper, popover->boundingRect());
++    g_state.popover_center_x = qRound(rect.center().x());
++    g_state.popover_bottom = qRound(rect.bottom());
++}
+ }
+ 
+ void protocol_test_setup(WaylandServer *server)
+@@ -35,8 +67,10 @@ void protocol_test_setup(WaylandServer *server)
+         userConfig->setAnimationMaximize(false);
+         userConfig->setAnimationFullscreen(false);
+         userConfig->setAnimationRestoreWindow(false);
++        userConfig->setAnimationDockPreview(false);
+     }
+     add_headless_output(server->backend(), false);
++    attach_test_pointer_device(server);
+     g_manager = server->shellHandler()->foreignToplevel();
+     QObject::connect(g_manager,
+                      &ForeignToplevelManagerInterfaceV3::requestDockPreview,
+@@ -107,9 +141,24 @@ extern "C" void ftm_read_server_state(void *data)
+         g_state.icon_width = icon.width();
+         g_state.icon_height = icon.height();
+     }
++    read_popover_state();
+     *static_cast<struct ftm_server_state *>(data) = g_state;
+ }
+ 
++extern "C" void ftm_open_popup(void *)
++{
++    // Only the stacking matters here, so an empty item stands in for a popup.
++    new QQuickItem(WaylandServer::instance()->shellHandler()->popupContainer());
++}
++
++extern "C" void ftm_point_at_popover(void *)
++{
++    auto *server = WaylandServer::instance();
++    auto *root = server->rootSurfaceContainer();
++    if (auto *popover = find_popover(root))
++        server->setCursorPosition(popover->mapToItem(root, popover->boundingRect().center()));
++}
++
+ extern "C" void ftm_render_and_settle(void *)
+ {
+     if (!g_wrapper)
+diff --git a/tests/protocols/treeland-foreign-toplevel-manager-v3/treeland-foreign-toplevel-manager-v3.c b/tests/protocols/treeland-foreign-toplevel-manager-v3/treeland-foreign-toplevel-manager-v3.c
+index b06ba55..6ea5310 100644
+--- a/tests/protocols/treeland-foreign-toplevel-manager-v3/treeland-foreign-toplevel-manager-v3.c
++++ b/tests/protocols/treeland-foreign-toplevel-manager-v3/treeland-foreign-toplevel-manager-v3.c
+@@ -15,6 +15,8 @@
+ 
+ extern void ftm_read_server_state(void *data);
+ extern void ftm_render_and_settle(void *data);
++extern void ftm_open_popup(void *data);
++extern void ftm_point_at_popover(void *data);
+ 
+ struct test_case {
+     const char *name;
+@@ -505,6 +507,77 @@ static int move_tooltip_surface(struct test_ctx *ctx)
+            && state.tooltip_direction == TREELAND_DOCK_PREVIEW_CONTEXT_V3_DIRECTION_LEFT;
+ }
+ 
++// The configuration that turns the animation off can arrive late, so give the
++// popover the time to slide into place.
++static int popover_settles_at(struct test_ctx *ctx, int center_x, int bottom)
++{
++    struct ftm_server_state state;
++
++    for (int i = 0; i < 200; ++i) {
++        if (!read_server_state(ctx, &state))
++            return 0;
++        // Centering an odd width rounds to whole pixels.
++        if (abs(state.popover_center_x - center_x) <= 1 && state.popover_bottom == bottom)
++            return 1;
++        usleep(10000);
++    }
++    TEST_ERROR("popover at %d,%d instead of %d,%d\n",
++               state.popover_center_x, state.popover_bottom, center_x, bottom);
++    return 0;
++}
++
++static int tooltip_is_above_open_popups(struct test_ctx *ctx)
++{
++    struct ftm_server_state state;
++
++    if (!ctx->context || !ctx->tooltip_surface2)
++        return 0;
++    // The tooltip of an icon in a popup of the dock must not end up behind it.
++    if (!invoke_on_server_thread(ftm_open_popup, NULL))
++        return 0;
++    treeland_dock_preview_context_v3_show_tooltip_surface(
++        ctx->context, ctx->tooltip_surface2, 40, -6,
++        TREELAND_DOCK_PREVIEW_CONTEXT_V3_DIRECTION_BOTTOM);
++    if (wl_display_roundtrip(ctx->display) < 0)
++        return 0;
++    if (!read_server_state(ctx, &state))
++        return 0;
++    if (!state.popover_shown || !state.popover_in_popup_layer || !state.popover_above_popups)
++        return 0;
++    // Being in another layer than the window does not move it.
++    if (!popover_settles_at(ctx, 40, -6))
++        return 0;
++
++    // A popup that opens afterwards, like a menu, covers the tooltip.
++    return invoke_on_server_thread(ftm_open_popup, NULL)
++           && read_server_state(ctx, &state)
++           && !state.popover_above_popups;
++}
++
++static int preview_returns_to_window_layer(struct test_ctx *ctx)
++{
++    struct ftm_server_state state;
++
++    if (!show_preview(ctx) || !read_server_state(ctx, &state))
++        return 0;
++    if (!state.popover_shown
++        || !state.popover_in_window_layer
++        || state.popover_in_popup_layer
++        || !popover_settles_at(ctx, 10, 20))
++        return 0;
++
++    // The dock keeps the preview open for as long as the pointer is on it.
++    ctx->context_enter_received = 0;
++    if (!invoke_on_server_thread(ftm_point_at_popover, NULL))
++        return 0;
++    for (int i = 0; i < 200 && !ctx->context_enter_received; ++i) {
++        usleep(10000);
++        if (wl_display_roundtrip(ctx->display) < 0)
++            return 0;
++    }
++    return ctx->context_enter_received;
++}
++
+ static int close_preview(struct test_ctx *ctx)
+ {
+     if (!ctx->context)
+@@ -734,6 +807,8 @@ static const struct test_case cases[] = {
+     { "context.show_tooltip_surface", show_tooltip_surface },
+     { "context.show_tooltip_surface_replace", replace_tooltip_surface },
+     { "context.show_tooltip_surface_move", move_tooltip_surface },
++    { "context.show_tooltip_surface_above_popups", tooltip_is_above_open_popups },
++    { "context.show_after_tooltip", preview_returns_to_window_layer },
+     { "context.close", close_preview },
+     { "handle.minimize_changes_wrapper", minimize_real_toplevel },
+     { "handle.restore_changes_wrapper", restore_real_toplevel },
+diff --git a/tests/protocols/treeland-foreign-toplevel-manager-v3/treeland-foreign-toplevel-manager-v3.h b/tests/protocols/treeland-foreign-toplevel-manager-v3/treeland-foreign-toplevel-manager-v3.h
+index 7099eef..1913105 100644
+--- a/tests/protocols/treeland-foreign-toplevel-manager-v3/treeland-foreign-toplevel-manager-v3.h
++++ b/tests/protocols/treeland-foreign-toplevel-manager-v3/treeland-foreign-toplevel-manager-v3.h
+@@ -62,6 +62,13 @@ struct ftm_server_state {
+     int      tooltip_y;
+     uint32_t tooltip_direction;
+     int      close_fired;
++    // Where the popover is drawn, relative to the window of the context.
++    int      popover_shown;
++    int      popover_in_popup_layer;
++    int      popover_in_window_layer;
++    int      popover_above_popups;
++    int      popover_center_x;
++    int      popover_bottom;
+ };
+ 
+ struct test_ctx {
+-- 
+2.98.0
+

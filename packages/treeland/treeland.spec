@@ -5,7 +5,7 @@
 
 Name:           treeland
 Version:        0.12.6
-Release:        4.20261226git%{shortcommit}%{?dist}.aurora15
+Release:        4.20261226git%{shortcommit}%{?dist}.aurora16
 Summary:        Wayland compositor for the Deepin desktop environment
 License:        (Apache-2.0 OR LGPL-3.0-only OR GPL-2.0-only OR GPL-3.0-only) AND MIT AND CC0-1.0
 URL:            https://github.com/Fedora-Remix-DDE/treeland-enhanced
@@ -39,6 +39,9 @@ Patch109:       https://raw.githubusercontent.com/jhenrique09/aurora-silicon-dde
 # aurora-silicon-dde: the compositor crashed, and the session with it, when an
 # application updated its cursor right after the pointer had left its window
 Patch110:       https://raw.githubusercontent.com/jhenrique09/aurora-silicon-dde/refs/heads/main/packages/treeland/aurora-0011-cursor-disconnect-a-dropped-surface-item.patch
+# aurora-silicon-dde: the tooltip of a hidden tray icon was behind the panel
+# that shows these icons
+Patch111:       https://raw.githubusercontent.com/jhenrique09/aurora-silicon-dde/refs/heads/main/packages/treeland/aurora-0012-dock-preview-show-tooltips-above-the-popups-of-the-dock.patch
 # aurora-silicon-dde: night light on outputs with a color matrix but no gamma
 # LUT. Needs the CTM support of dde-wlroots 0.20.2-16.*.aurora2, which is linked
 # statically; against a dde-wlroots without it this builds but changes nothing.
@@ -266,6 +269,10 @@ popd
 #   dh_installsystemd --no-start --no-stop-on-upgrade
 
 %changelog
+* Tue Dec 29 2026 aurora-silicon-dde <noreply@invalid> - 0.12.6-4.20261226gitd8e57fe.aurora16
+- Dock: the tooltip of an icon in the panel of hidden tray icons is shown above
+  the panel. For the icons of the second row it was behind it.
+
 * Sun Dec 27 2026 aurora-silicon-dde <noreply@invalid> - 0.12.6-4.20261226gitd8e57fe.aurora15
 - Cursor: fix a crash of the compositor when an application updates its cursor
   surface right after the compositor stopped showing it, for example because

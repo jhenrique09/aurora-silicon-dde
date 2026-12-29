@@ -6,11 +6,11 @@ and how to build them.
 
 ## Aurora Silicon DDE changes
 
-Packaged as `treeland 0.12.6-4.20261226git.aurora15`. Brightness of a panel that has a backlight and no gamma LUT, with a perceptual curve; corner radius of popups shown again; the Info key; lines around a software cursor; the dock that vanished with a high window opacity; selections lost in Zed while fcitx5 runs; menus that opened on the screen next to a maximized window; a crash when an application updates a cursor that is no longer shown; night light through the color matrix of the CRTC; fingerprint on the lock screen; a mode list that changes in a running session; a transient white point.
+Packaged as `treeland 0.12.6-4.20261226git.aurora16`. Brightness of a panel that has a backlight and no gamma LUT, with a perceptual curve; corner radius of popups shown again; the Info key; lines around a software cursor; the dock that vanished with a high window opacity; selections lost in Zed while fcitx5 runs; menus that opened on the screen next to a maximized window; a crash when an application updates a cursor that is no longer shown; night light through the color matrix of the CRTC; fingerprint on the lock screen; a mode list that changes in a running session; a transient white point.
 
 Build the `ddm` and `dde-wlroots` of this project first: the spec needs `ddm-devel(fingerprint-unlock)` and the `.aurora3` dde-wlroots, which is linked statically.
 
-`aurora-0002` and the rounding part of `aurora-0001` are proposed upstream as [linuxdeepin/treeland#1919](https://github.com/linuxdeepin/treeland/pull/1919), `aurora-0301` as [#1920](https://github.com/linuxdeepin/treeland/pull/1920), `aurora-0008` as [#1928](https://github.com/linuxdeepin/treeland/pull/1928), `aurora-0009` as [#1926](https://github.com/linuxdeepin/treeland/pull/1926), `aurora-0010` as [#1927](https://github.com/linuxdeepin/treeland/pull/1927). `aurora-0011` as [#1930](https://github.com/linuxdeepin/treeland/pull/1930), for the crash reported in [#1929](https://github.com/linuxdeepin/treeland/issues/1929).
+`aurora-0002` and the rounding part of `aurora-0001` are proposed upstream as [linuxdeepin/treeland#1919](https://github.com/linuxdeepin/treeland/pull/1919), `aurora-0301` as [#1920](https://github.com/linuxdeepin/treeland/pull/1920), `aurora-0008` as [#1928](https://github.com/linuxdeepin/treeland/pull/1928), `aurora-0009` as [#1926](https://github.com/linuxdeepin/treeland/pull/1926), `aurora-0010` as [#1927](https://github.com/linuxdeepin/treeland/pull/1927). `aurora-0011` as [#1930](https://github.com/linuxdeepin/treeland/pull/1930), for the crash reported in [#1929](https://github.com/linuxdeepin/treeland/issues/1929). `aurora-0012` has not been sent upstream yet.
 
 ### Patch100: [`aurora-0001-output-apply-backlight-brightness-without-gamma-lut.patch`](aurora-0001-output-apply-backlight-brightness-without-gamma-lut.patch)
 
@@ -127,6 +127,16 @@ event loop does that, the item keeps following its surface, which is still
 alive. A commit that changes the buffer offset, handled in the same
 iteration of the event loop, then reached the slot that reads the offset
 from cursorSurfaceItem. That is null by then, and the compositor crashed.
+
+### Patch111: [`aurora-0012-dock-preview-show-tooltips-above-the-popups-of-the-dock.patch`](aurora-0012-dock-preview-show-tooltips-above-the-popups-of-the-dock.patch)
+
+**dock-preview: show tooltips above the popups of the dock**
+
+The dock hands its tooltips to the compositor, which draws them in the same
+item as the window previews. That item was put in the layer of the dock,
+below the layer of the popups. The panel with the hidden tray icons is a
+popup, so the tooltip of an icon in it that opens over the panel, like the
+ones of the second row, was behind the panel and could not be read.
 
 ### Patch201: [`aurora-0201-output-apply-color-temperature-through-color-matrix.patch`](aurora-0201-output-apply-color-temperature-through-color-matrix.patch)
 
