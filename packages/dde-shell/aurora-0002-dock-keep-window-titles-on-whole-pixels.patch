@@ -1,0 +1,84 @@
+From 5cf8154377bf9512c86761a71f1a321ae2b83c85 Mon Sep 17 00:00:00 2001
+From: aurora-silicon-dde <noreply@invalid>
+Date: Tue, 29 Dec 2026 15:07:11 -0300
+Subject: [PATCH] fix(dock): keep window titles on whole pixels
+
+A title that is cut fades out at the end, which draws it into a layer
+first. With a fractional scale neither the size nor the position of that
+layer is a whole number of pixels, so it is resampled on the way to the
+screen: the letters are blurred, or lose a column of pixels. At 125 % the
+second "i" of a title was almost gone.
+
+Give the layer a whole number of pixels and move the title to the nearest
+one, as the icon next to it already is. Titles without a fade are moved as
+well: they lose a column when they start exactly between two pixels.
+---
+ .../dock/taskmanager/package/AppItemTitle.qml | 31 ++++++++++++++++++-
+ 1 file changed, 30 insertions(+), 1 deletion(-)
+
+diff --git a/panels/dock/taskmanager/package/AppItemTitle.qml b/panels/dock/taskmanager/package/AppItemTitle.qml
+index 5e66407..4d45781 100644
+--- a/panels/dock/taskmanager/package/AppItemTitle.qml
++++ b/panels/dock/taskmanager/package/AppItemTitle.qml
+@@ -6,6 +6,7 @@ import QtQuick
+ import QtQuick.Controls
+ import Qt5Compat.GraphicalEffects
+ 
++import org.deepin.ds 1.0
+ import org.deepin.ds.dock.taskmanager 1.0
+ import org.deepin.dtk 1.0 as D
+ 
+@@ -16,6 +17,23 @@ Item {
+     property string text: ""
+     property color textColor: D.DTK.themeType === D.ApplicationHelper.DarkType ? "#FFFFFF" : "#000000"
+ 
++    readonly property real devicePixelRatio: Panel.devicePixelRatio
++
++    // Position in the window. Walking up the parents, unlike mapToItem(),
++    // updates the binding when any of them moves.
++    readonly property point scenePosition: {
++        let x = 0, y = 0
++        for (let item = root; item.parent; item = item.parent) {
++            x += item.x
++            y += item.y
++        }
++        return Qt.point(x, y)
++    }
++
++    function alignToPixel(value) {
++        return Math.round(value * devicePixelRatio) / devicePixelRatio
++    }
++
+     // An elided title must keep the calculator's fixed width: following the
+     // visible prefix would reflow the whole taskbar whenever a long title
+     // changes.
+@@ -35,6 +53,11 @@ Item {
+ 
+     Loader {
+         id: titleLoader
++        // With a fractional scale the title may start between two pixels. The
++        // layer below would be resampled, and even text without a layer loses
++        // a column of pixels half way between two.
++        x: root.alignToPixel(root.scenePosition.x) - root.scenePosition.x
++        y: root.alignToPixel(root.scenePosition.y) - root.scenePosition.y
+         active: root.enabled && root.TextCalculator.elidedText.length > 0
+         sourceComponent: Text {
+             id: titleText
+@@ -44,7 +67,13 @@ Item {
+             color: root.textColor            
+             font: root.TextCalculator.calculator.font
+             verticalAlignment: Text.AlignVCenter
+-                    
++
++            // The layer has to map its texture to the screen one to one.
++            readonly property size pixelSize: Qt.size(Math.ceil(implicitWidth * root.devicePixelRatio),
++                                                      Math.ceil(implicitHeight * root.devicePixelRatio))
++            width: layer.enabled ? pixelSize.width / root.devicePixelRatio : implicitWidth
++            height: layer.enabled ? pixelSize.height / root.devicePixelRatio : implicitHeight
++            layer.textureSize: pixelSize
+             layer.enabled: root.TextCalculator.ellipsisWidth > 0
+             layer.effect: OpacityMask {
+                 maskSource: Rectangle {
+-- 
+2.98.0
+

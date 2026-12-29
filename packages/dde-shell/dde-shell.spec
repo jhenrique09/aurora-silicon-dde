@@ -9,7 +9,7 @@
 
 Name:           dde-shell
 Version:        6.3.2
-Release:        3%{?dist}.aurora2
+Release:        3%{?dist}.aurora3
 Summary:        DDE shell, dock and desktop plugin framework
 License:        GPL-3.0-or-later
 URL:            https://github.com/linuxdeepin/dde-shell
@@ -17,6 +17,8 @@ Source0:        https://github.com/Fedora-Remix-DDE/dde-shell-enhanced/archive/%
 Patch0:         https://raw.githubusercontent.com/Fedora-DDE-Remix/Deepin-Desktop-Environment/refs/heads/main/dde-shell/01-optional-examples.patch
 # aurora-silicon-dde: report where tray icons are on Wayland
 Patch100:       https://raw.githubusercontent.com/jhenrique09/aurora-silicon-dde/refs/heads/main/packages/dde-shell/aurora-0001-dock-report-where-tray-icons-are-on-wayland.patch
+# aurora-silicon-dde: blurred window titles with a fractional scale
+Patch101:       https://raw.githubusercontent.com/jhenrique09/aurora-silicon-dde/refs/heads/main/packages/dde-shell/aurora-0002-dock-keep-window-titles-on-whole-pixels.patch
 
 BuildRequires:  cmake
 BuildRequires:  clang
