@@ -6,7 +6,7 @@ and how to build them.
 
 ## Aurora Silicon DDE changes
 
-Packaged as `dde-shell 6.3.2-3.aurora3`. The dock tells tray plugins where their icons are in a Treeland session. `dde-tray-loader` of this project uses it. Window titles are drawn on whole pixels, so they are no longer blurred with a fractional scale.
+Packaged as `dde-shell 6.3.2-3.aurora4`. The dock tells tray plugins where their icons are in a Treeland session. `dde-tray-loader` of this project uses it. Window titles are drawn on whole pixels, so they are no longer blurred with a fractional scale.
 
 ### Patch100: [`aurora-0001-dock-report-where-tray-icons-are-on-wayland.patch`](aurora-0001-dock-report-where-tray-icons-are-on-wayland.patch)
 

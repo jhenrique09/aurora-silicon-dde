@@ -20,14 +20,17 @@ trayWindowPosition method gets the position of the click as it is.
 
 This needs the desktopGeometry property of the dock. Without it the
 position stays (0, 0).
+
+The calls to the dock are asynchronous, so a dock that does not answer only
+delays the activation, by 200 ms at most.
 ---
  plugins/application-tray/CMakeLists.txt         |  1 +
- plugins/application-tray/activationposition.h   | 26 +++++++++++
- plugins/application-tray/sniprotocolhandler.cpp | 60 +++++++++++++++++++++++--
- plugins/application-tray/sniprotocolhandler.h   |  1 +
- tests/CMakeLists.txt                            |  5 +++
- tests/activationposition.cpp                    | 38 ++++++++++++++++
- 6 files changed, 127 insertions(+), 4 deletions(-)
+ plugins/application-tray/activationposition.h   | 28 +++++++++
+ plugins/application-tray/sniprotocolhandler.cpp | 80 +++++++++++++++++++++++--
+ plugins/application-tray/sniprotocolhandler.h   |  2 +
+ tests/CMakeLists.txt                            |  5 ++
+ tests/activationposition.cpp                    | 48 +++++++++++++++
+ 6 files changed, 160 insertions(+), 4 deletions(-)
  create mode 100644 plugins/application-tray/activationposition.h
  create mode 100644 tests/activationposition.cpp
 
@@ -45,10 +48,10 @@ index 386623d..e9acfa3 100644
      trayplugin.cpp trayplugin.h
 diff --git a/plugins/application-tray/activationposition.h b/plugins/application-tray/activationposition.h
 new file mode 100644
-index 0000000..eff1d5a
+index 0000000..4af4fec
 --- /dev/null
 +++ b/plugins/application-tray/activationposition.h
-@@ -0,0 +1,26 @@
+@@ -0,0 +1,28 @@
 +// SPDX-FileCopyrightText: 2026 UnionTech Software Technology Co., Ltd.
 +//
 +// SPDX-License-Identifier: GPL-3.0-or-later
@@ -63,7 +66,9 @@ index 0000000..eff1d5a
 +
 +// Converts a position on a Wayland desktop to the X screen of XWayland, which
 +// shows the whole desktop scaled by one factor, whatever the scale of each
-+// screen is. Returns (0, 0) when either size is unknown.
++// screen is. The origins are the same: XWayland does not move a desktop that
++// does not start at (0, 0), its root window reaches from 0 to the right edge.
++// Returns (0, 0) when either size is unknown.
 +inline QPoint desktopToX11(const QPoint &pos, const QRect &desktop, const QSize &rootWindow)
 +{
 +    const int right = desktop.x() + desktop.width();
@@ -76,7 +81,7 @@ index 0000000..eff1d5a
 +
 +}
 diff --git a/plugins/application-tray/sniprotocolhandler.cpp b/plugins/application-tray/sniprotocolhandler.cpp
-index 6c2fb7a..09b7775 100644
+index 6c2fb7a..e5c80ea 100644
 --- a/plugins/application-tray/sniprotocolhandler.cpp
 +++ b/plugins/application-tray/sniprotocolhandler.cpp
 @@ -3,6 +3,7 @@
@@ -87,64 +92,79 @@ index 6c2fb7a..09b7775 100644
  #include "abstracttrayprotocol.h"
  #include "statusnotifieriteminterface.h"
  
-@@ -12,6 +13,9 @@
+@@ -12,7 +13,12 @@
  
  #include "dbusmenuimporter.h"
  
 +#include <QDBusConnection>
 +#include <QDBusMessage>
-+#include <QDBusReply>
++#include <QDBusPendingCallWatcher>
++#include <QDBusPendingReply>
  #include <QMouseEvent>
++#include <QPromise>
  #include <QWindow>
  #include <QThreadPool>
-@@ -323,12 +327,59 @@ bool SniTrayProtocolHandler::enabled() const
+ #include <QRunnable>
+@@ -323,12 +329,76 @@ bool SniTrayProtocolHandler::enabled() const
      return m_sniInter->isValid();
  }
  
-+// The screens of the session, in logical coordinates. The plugins are Wayland
-+// clients of the dock, so QScreen does not know them. Empty if the dock does not
-+// have the property; such a dock reports a wrong position for the items too.
-+static QRect desktopGeometry()
++static QDBusPendingCall callDock(const QString &interface, const QString &method, const QVariantList &arguments)
 +{
-+    auto message = QDBusMessage::createMethodCall(QStringLiteral("org.deepin.ds.Dock"), QStringLiteral("/org/deepin/ds/Dock"),
-+                                                  QStringLiteral("org.freedesktop.DBus.Properties"), QStringLiteral("Get"));
-+    message << QStringLiteral("org.deepin.dde.Dock1") << QStringLiteral("desktopGeometry");
-+    const QDBusReply<QDBusVariant> reply = QDBusConnection::sessionBus().call(message, QDBus::Block, 200);
-+    return reply.isValid() ? qdbus_cast<QRect>(reply.value().variant()) : QRect();
-+}
-+
-+// Where a window that an item opens for a click at pos should start, so that the
-+// dock and its popups do not cover it. It is pos if the dock cannot tell.
-+static QPoint windowPosition(const QPoint &pos)
-+{
-+    auto message = QDBusMessage::createMethodCall(QStringLiteral("org.deepin.ds.Dock"), QStringLiteral("/org/deepin/ds/Dock"),
-+                                                  QStringLiteral("org.deepin.dde.Dock1"), QStringLiteral("trayWindowPosition"));
-+    message << pos.x() << pos.y();
-+    const QDBusReply<QPoint> reply = QDBusConnection::sessionBus().call(message, QDBus::Block, 200);
-+    return reply.isValid() ? reply.value() : pos;
++    auto message = QDBusMessage::createMethodCall(QStringLiteral("org.deepin.ds.Dock"), QStringLiteral("/org/deepin/ds/Dock"), interface, method);
++    message.setArguments(arguments);
++    return QDBusConnection::sessionBus().asyncCall(message, 200);
 +}
 +
 +// The position to report to the item for a click at pos in our window. Items use
 +// it to place a window of their own next to the icon, and only X11 clients can
 +// do that, so it is a position on the X screen. (0, 0) when it is not known.
-+QPoint SniTrayProtocolHandler::activationPosition(const QPoint &pos) const
++QFuture<QPoint> SniTrayProtocolHandler::activationPosition(const QPoint &pos)
 +{
-+    auto *win = window()->windowHandle();
-+    if (!win)
-+        return {};
++    auto promise = std::make_shared<QPromise<QPoint>>();
++    promise->start();
++    const auto finish = [promise](const QPoint &position) {
++        promise->addResult(position);
++        promise->finish();
++        return promise->future();
++    };
 +
-+    const QPoint origin = Plugin::EmbedPlugin::get(win)->rawGlobalPos();
++    // The dock reports (0, 0) for an item that is not visible.
++    auto *win = window()->windowHandle();
++    const QPoint origin = win ? Plugin::EmbedPlugin::get(win)->rawGlobalPos() : QPoint();
 +    if (origin.isNull())
-+        return {};
++        return finish({});
 +
 +    // The dock reports physical pixels in an X11 session.
 +    if (qgetenv("XDG_SESSION_TYPE") != "wayland")
-+        return origin + pos * win->devicePixelRatio();
++        return finish(origin + pos * win->devicePixelRatio());
 +
 +    if (!UTIL->isXAvaliable())
-+        return {};
++        return finish({});
 +
-+    return desktopToX11(windowPosition(origin + pos), desktopGeometry(), UTIL->getX11WindowGeometry(UTIL->getRootWindow()).size());
++    const QPoint click = origin + pos;
++    const QString dock = QStringLiteral("org.deepin.dde.Dock1");
++    // The screens of the session, in logical coordinates. The plugins are Wayland
++    // clients of the dock, so QScreen does not know them. A dock without the
++    // property reports a wrong position for the items too.
++    const QDBusPendingReply<QDBusVariant> desktop = callDock(QStringLiteral("org.freedesktop.DBus.Properties"), QStringLiteral("Get"),
++                                                             {dock, QStringLiteral("desktopGeometry")});
++    // Where a window should start so that the dock and its popups do not cover it.
++    const QDBusPendingReply<QPoint> outside = callDock(dock, QStringLiteral("trayWindowPosition"), {click.x(), click.y()});
++
++    const auto update = [desktop, outside, click, finish, promise] {
++        if (!desktop.isFinished() || !outside.isFinished() || promise->future().isFinished())
++            return;
++        const QRect geometry = desktop.isValid() ? qdbus_cast<QRect>(desktop.value().variant()) : QRect();
++        finish(desktopToX11(outside.isValid() ? outside.value() : click, geometry,
++                            UTIL->getX11WindowGeometry(UTIL->getRootWindow()).size()));
++    };
++    for (const QDBusPendingCall &call : {QDBusPendingCall(desktop), QDBusPendingCall(outside)}) {
++        auto *watcher = new QDBusPendingCallWatcher(call, this);
++        connect(watcher, &QDBusPendingCallWatcher::finished, this, update);
++        connect(watcher, &QDBusPendingCallWatcher::finished, watcher, &QObject::deleteLater);
++    }
++    return promise->future();
 +}
 +
  bool SniTrayProtocolHandler::eventFilter(QObject *watched, QEvent *event)
@@ -153,46 +173,60 @@ index 6c2fb7a..09b7775 100644
          if (event->type() == QEvent::MouseButtonRelease) {
              QMouseEvent* mouseEvent = static_cast<QMouseEvent*>(event);
              if (mouseEvent->button() == Qt::LeftButton) {
-+                const QPoint position = activationPosition(mouseEvent->pos());
++                const auto position = activationPosition(mouseEvent->pos());
++                const auto activate = [this, position] {
++                    QFuture<QPoint>(position).then(this, [this](const QPoint &pos) {
++                        m_sniInter->Activate(pos.x(), pos.y());
++                    });
++                };
                  auto *activation = new XdgActivation(this);
                  if (activation->isActive()) {
                      auto *win = window()->windowHandle();
-@@ -338,21 +389,22 @@ bool SniTrayProtocolHandler::eventFilter(QObject *watched, QEvent *event)
+@@ -338,21 +408,23 @@ bool SniTrayProtocolHandler::eventFilter(QObject *watched, QEvent *event)
                      }
  
                      auto sniInter = m_sniInter;
 -                    connect(activation, &XdgActivation::tokenReady, this, [sniInter, activation](const QString &token) {
-+                    connect(activation, &XdgActivation::tokenReady, this, [sniInter, activation, position](const QString &token) {
++                    connect(activation, &XdgActivation::tokenReady, this, [sniInter, activation, activate](const QString &token) {
                          if (!token.isEmpty()) {
                              sniInter->ProvideXdgActivationToken(token);
                          }
 -                        sniInter->Activate(0, 0);
-+                        sniInter->Activate(position.x(), position.y());
++                        activate();
                          activation->deleteLater();
                      }, Qt::SingleShotConnection);
                      activation->requestToken(win);
                  } else {
 -                    m_sniInter->Activate(0, 0);
-+                    m_sniInter->Activate(position.x(), position.y());
++                    activate();
                      activation->deleteLater();
                  }
              } else if (mouseEvent->button() == Qt::RightButton) {
                  if (!menuImporter()) {
 -                    m_sniInter->ContextMenu(0, 0);
-+                    const QPoint position = activationPosition(mouseEvent->pos());
-+                    m_sniInter->ContextMenu(position.x(), position.y());
++                    activationPosition(mouseEvent->pos()).then(this, [this](const QPoint &pos) {
++                        m_sniInter->ContextMenu(pos.x(), pos.y());
++                    });
                      return false;
                  }
  
 diff --git a/plugins/application-tray/sniprotocolhandler.h b/plugins/application-tray/sniprotocolhandler.h
-index 69d9fa2..3f9c05a 100644
+index 69d9fa2..e57a521 100644
 --- a/plugins/application-tray/sniprotocolhandler.h
 +++ b/plugins/application-tray/sniprotocolhandler.h
-@@ -77,6 +77,7 @@ private:
+@@ -9,6 +9,7 @@
+ #include "statusnotifierwatcherinterface.h"
+ #include "api/types/dbusimagelist.h"
+ 
++#include <QFuture>
+ #include <QMenu>
+ #include <QPixmap>
+ #include <DLabel>
+@@ -77,6 +78,7 @@ private:
      void generateId();
      void init();
      DBusMenuImporter *menuImporter() const;
-+    QPoint activationPosition(const QPoint &pos) const;
++    QFuture<QPoint> activationPosition(const QPoint &pos);
  
  private:
      QString m_dbusUniqueName;
@@ -211,10 +245,10 @@ index b85552b..bad4c0e 100644
 +add_test(NAME activationposition-test COMMAND activationposition-test)
 diff --git a/tests/activationposition.cpp b/tests/activationposition.cpp
 new file mode 100644
-index 0000000..b7c79e5
+index 0000000..2a25004
 --- /dev/null
 +++ b/tests/activationposition.cpp
-@@ -0,0 +1,38 @@
+@@ -0,0 +1,48 @@
 +// SPDX-FileCopyrightText: 2026 UnionTech Software Technology Co., Ltd.
 +//
 +// SPDX-License-Identifier: GPL-3.0-or-later
@@ -241,6 +275,16 @@ index 0000000..b7c79e5
 +    void unscaled()
 +    {
 +        QCOMPARE(tray::desktopToX11({100, 200}, {0, 0, 1920, 1080}, {1920, 1080}), QPoint(100, 200));
++    }
++
++    // Sizes and positions of XWayland 24.1 in Treeland: the outputs of the X
++    // screen start at -1792 and at 875.
++    void desktopNotAtOrigin()
++    {
++        QCOMPARE(tray::desktopToX11({0, 64}, {-1024, 0, 1755, 576}, {1280, 1008}), QPoint(0, 112));
++        const QPoint left = tray::desktopToX11({-1024, 0}, {-1024, 0, 1755, 576}, {1280, 1008});
++        QVERIFY(qAbs(left.x() + 1792) <= 1);
++        QCOMPARE(tray::desktopToX11({500, 0}, {500, 0, 1755, 576}, {3947, 1008}), QPoint(875, 0));
 +    }
 +
 +    void unknownSizes()

@@ -9,7 +9,7 @@
 
 Name:           dde-shell
 Version:        6.3.2
-Release:        3%{?dist}.aurora3
+Release:        3%{?dist}.aurora4
 Summary:        DDE shell, dock and desktop plugin framework
 License:        GPL-3.0-or-later
 URL:            https://github.com/linuxdeepin/dde-shell

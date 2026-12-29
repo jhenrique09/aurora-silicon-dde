@@ -9,7 +9,8 @@ client is not told where its windows are, so that position is (0, 0) and
 the items of a dock at the bottom were reported at the top of the desktop.
 
 Work out where the compositor puts the dock from its screen, anchors and
-margins, and add that. The position is sent in logical coordinates on
+margins, and add that, for the tray icons and for the cards at the left of
+the dock in fashion mode. The position is sent in logical coordinates on
 Wayland; nothing changes on X11.
 
 The plugins are clients of the dock and do not see the screens, so add
@@ -24,14 +25,15 @@ dock or of the popup with the hidden icons.
 ---
  panels/dock/CMakeLists.txt                         |  1 +
  panels/dock/api/dbus/org.deepin.ds.dock.xml        |  9 +++
- panels/dock/dockpanel.cpp                          | 88 ++++++++++++++++++++++
- panels/dock/dockpanel.h                            | 19 +++++
- panels/dock/layerwindoworigin.h                    | 57 ++++++++++++++
+ panels/dock/cardleft/package/CardLeftDockArea.qml  | 12 +++-
+ panels/dock/dockpanel.cpp                          | 80 ++++++++++++++++++++++
+ panels/dock/dockpanel.h                            | 21 ++++++
+ panels/dock/layerwindoworigin.h                    | 68 ++++++++++++++++++
  panels/dock/pluginmanagerextension.cpp             |  7 ++
  .../package/ActionLegacyTrayPluginDelegate.qml     |  6 +-
  tests/panels/dock/docktests/CMakeLists.txt         | 19 +++++
- .../dock/docktests/layerwindoworigintests.cpp      | 46 +++++++++++
- 9 files changed, 250 insertions(+), 2 deletions(-)
+ .../dock/docktests/layerwindoworigintests.cpp      | 57 +++++++++++++++
+ 10 files changed, 276 insertions(+), 4 deletions(-)
  create mode 100644 panels/dock/layerwindoworigin.h
  create mode 100644 tests/panels/dock/docktests/layerwindoworigintests.cpp
 
@@ -70,8 +72,39 @@ index b698236..2395c8c 100644
 +        </method>
      </interface>
  </node>
+diff --git a/panels/dock/cardleft/package/CardLeftDockArea.qml b/panels/dock/cardleft/package/CardLeftDockArea.qml
+index ea904f1..c43141d 100644
+--- a/panels/dock/cardleft/package/CardLeftDockArea.qml
++++ b/panels/dock/cardleft/package/CardLeftDockArea.qml
+@@ -336,9 +336,11 @@ AppletDockItem {
+                                                         Math.round(windowPosition.y),
+                                                         Math.round(width),
+                                                         Math.round(height)))
++                    // On Wayland the position of the window is only known
++                    // relative to the dock.
+                     const globalPosition = surfaceHost.mapToGlobal(0, 0)
+-                    plugin.setGlobalPos(Qt.point(Math.round(globalPosition.x),
+-                                                 Math.round(globalPosition.y)))
++                    plugin.setGlobalPos(Qt.point(Math.round(globalPosition.x) + Panel.windowOffset.x,
++                                                 Math.round(globalPosition.y) + Panel.windowOffset.y))
+                     surfaceItem.fixPosition()
+                 }
+ 
+@@ -356,6 +358,12 @@ AppletDockItem {
+                     }
+                     root.updateContentHovered()
+                 }
++                Connections {
++                    target: Panel
++                    function onWindowOffsetChanged() {
++                        Qt.callLater(surfaceHost.updateSurfaceGeometry)
++                    }
++                }
+                 // A plugin reports its order right after its card surface is
+                 // created, so the card starts out unordered and has to be
+                 // sorted into place once the value arrives.
 diff --git a/panels/dock/dockpanel.cpp b/panels/dock/dockpanel.cpp
-index 456356b..59304e7 100644
+index 456356b..5d922c2 100644
 --- a/panels/dock/dockpanel.cpp
 +++ b/panels/dock/dockpanel.cpp
 @@ -6,6 +6,8 @@
@@ -109,13 +142,25 @@ index 456356b..59304e7 100644
  QRect DockPanel::contentRectInWindow()
  {
      const auto dockContentRect = window()->property("dockContentRect").toRect();
-@@ -337,6 +351,41 @@ void DockPanel::setFrontendWindowRect(int transformOffsetX, int transformOffsetY
+@@ -337,6 +351,45 @@ void DockPanel::setFrontendWindowRect(int transformOffsetX, int transformOffsetY
      m_frontendWindowRect = QRect(screenGeometry.x() + xOffset * ratio, screenGeometry.y() + yOffset * ratio, geometry.width() * ratio, geometry.height() * ratio);
  }
  
 +QPoint DockPanel::windowOffset() const
 +{
 +    return m_windowOffset;
++}
++
++static Qt::Edges layerWindowAnchors(QWindow *window)
++{
++    using DS_NAMESPACE::DLayerShellWindow;
++    const auto anchors = DLayerShellWindow::get(window)->anchors();
++    Qt::Edges edges;
++    edges.setFlag(Qt::LeftEdge, anchors.testFlag(DLayerShellWindow::AnchorLeft));
++    edges.setFlag(Qt::RightEdge, anchors.testFlag(DLayerShellWindow::AnchorRight));
++    edges.setFlag(Qt::TopEdge, anchors.testFlag(DLayerShellWindow::AnchorTop));
++    edges.setFlag(Qt::BottomEdge, anchors.testFlag(DLayerShellWindow::AnchorBottom));
++    return edges;
 +}
 +
 +void DockPanel::updateWindowOffset()
@@ -129,18 +174,10 @@ index 456356b..59304e7 100644
 +        return;
 +    m_offsetScreenConnection = connect(win->screen(), &QScreen::geometryChanged, this, &DockPanel::updateWindowOffset);
 +
-+    using DS_NAMESPACE::DLayerShellWindow;
-+    const auto *layerWindow = DLayerShellWindow::get(win);
-+    const auto anchors = layerWindow->anchors();
-+    Qt::Edges edges;
-+    edges.setFlag(Qt::LeftEdge, anchors.testFlag(DLayerShellWindow::AnchorLeft));
-+    edges.setFlag(Qt::RightEdge, anchors.testFlag(DLayerShellWindow::AnchorRight));
-+    edges.setFlag(Qt::TopEdge, anchors.testFlag(DLayerShellWindow::AnchorTop));
-+    edges.setFlag(Qt::BottomEdge, anchors.testFlag(DLayerShellWindow::AnchorBottom));
-+
++    const auto *layerWindow = DS_NAMESPACE::DLayerShellWindow::get(win);
 +    const QMargins margins(layerWindow->leftMargin(), layerWindow->topMargin(),
 +                           layerWindow->rightMargin(), layerWindow->bottomMargin());
-+    const QPoint offset = layerWindowOrigin(win->screen()->geometry(), win->size(), edges, margins) - win->position();
++    const QPoint offset = layerWindowOrigin(win->screen()->geometry(), win->size(), layerWindowAnchors(win), margins) - win->position();
 +    if (offset == m_windowOffset)
 +        return;
 +
@@ -151,7 +188,7 @@ index 456356b..59304e7 100644
  ColorTheme DockPanel::colorTheme()
  {
      return m_theme;
-@@ -431,6 +480,7 @@ void DockPanel::setIndicatorStyle(const IndicatorStyle& style)
+@@ -431,6 +484,7 @@ void DockPanel::setIndicatorStyle(const IndicatorStyle& style)
  void DockPanel::onWindowGeometryChanged()
  {
      setFrontendWindowRect(0, 0);
@@ -159,7 +196,7 @@ index 456356b..59304e7 100644
      Q_EMIT frontendWindowRectChanged(m_frontendWindowRect);
      Q_EMIT geometryChanged(geometry());
  }
-@@ -464,6 +514,44 @@ void DockPanel::ReloadPlugins()
+@@ -464,6 +518,32 @@ void DockPanel::ReloadPlugins()
  // TODO: implement this function
  }
  
@@ -184,28 +221,16 @@ index 456356b..59304e7 100644
 +        }
 +    }
 +
-+    Qt::Edge edge = Qt::BottomEdge;
-+    switch (position()) {
-+    case Top:
-+        edge = Qt::TopEdge;
-+        break;
-+    case Right:
-+        edge = Qt::RightEdge;
-+        break;
-+    case Bottom:
-+        break;
-+    case Left:
-+        edge = Qt::LeftEdge;
-+        break;
-+    }
-+    return positionOutside(area.translated(m_windowOffset), pos, edge);
++    // Not position(): it is already the new one while the dock hides at the old
++    // edge, before it moves.
++    return positionOutside(area.translated(m_windowOffset), pos, layerWindowEdge(layerWindowAnchors(window())));
 +}
 +
  void DockPanel::callShow()
  {
  // TODO: implement this function
 diff --git a/panels/dock/dockpanel.h b/panels/dock/dockpanel.h
-index 7a54e83..5096bec 100644
+index 7a54e83..cc08cce 100644
 --- a/panels/dock/dockpanel.h
 +++ b/panels/dock/dockpanel.h
 @@ -19,9 +19,17 @@ class DockPanel : public DS_NAMESPACE::DPanel, public QDBusContext
@@ -226,14 +251,16 @@ index 7a54e83..5096bec 100644
      Q_PROPERTY(bool compositorReady READ compositorReady WRITE setCompositorReady NOTIFY compositorReadyChanged FINAL)
  
      Q_PROPERTY(HideState hideState READ hideState WRITE setHideState NOTIFY hideStateChanged FINAL)
-@@ -57,12 +65,19 @@ public:
+@@ -57,12 +65,21 @@ public:
  
      void ReloadPlugins();
      void callShow();
 +    // Where a window that a tray item opens for a click at (x, y) should start:
 +    // at the edge of the dock, or of the dock popup the item is in, that faces
 +    // the desktop. The dock and its popups are above normal windows and would
-+    // cover a window that starts at the click itself.
++    // cover a window that starts at the click itself. In logical coordinates, like
++    // desktopGeometry. Only for Wayland: the positions that plugins get on X11 are
++    // in physical pixels.
 +    QPoint trayWindowPosition(int x, int y);
  
      QRect geometry();
@@ -246,7 +273,7 @@ index 7a54e83..5096bec 100644
  
      HideState hideState();
  
-@@ -140,6 +155,7 @@ protected:
+@@ -140,6 +157,7 @@ protected:
  
  private Q_SLOTS:
      void onWindowGeometryChanged();
@@ -254,7 +281,7 @@ index 7a54e83..5096bec 100644
      void launcherVisibleChanged(bool visible);
      void updateDockScreen();
      void onPrimaryScreenChanged();
-@@ -149,6 +165,7 @@ private Q_SLOTS:
+@@ -149,6 +167,7 @@ private Q_SLOTS:
  Q_SIGNALS:
      void geometryChanged(QRect geometry);
      void frontendWindowRectChanged(QRect frontendWindowRect);
@@ -262,7 +289,7 @@ index 7a54e83..5096bec 100644
      void hideStateChanged(HideState state);
      void colorThemeChanged(ColorTheme theme);
      void compositorReadyChanged();
-@@ -195,6 +212,8 @@ private:
+@@ -195,6 +214,8 @@ private:
      bool m_contextDragging;
      bool m_isResizing;
      QRect m_frontendWindowRect;
@@ -273,10 +300,10 @@ index 7a54e83..5096bec 100644
  }
 diff --git a/panels/dock/layerwindoworigin.h b/panels/dock/layerwindoworigin.h
 new file mode 100644
-index 0000000..d5dfad8
+index 0000000..a395973
 --- /dev/null
 +++ b/panels/dock/layerwindoworigin.h
-@@ -0,0 +1,57 @@
+@@ -0,0 +1,68 @@
 +// SPDX-FileCopyrightText: 2026 UnionTech Software Technology Co., Ltd.
 +//
 +// SPDX-License-Identifier: GPL-3.0-or-later
@@ -311,6 +338,17 @@ index 0000000..d5dfad8
 +                  place(screen.y(), screen.height(), window.height(),
 +                        anchors.testFlag(Qt::TopEdge), anchors.testFlag(Qt::BottomEdge),
 +                        margins.top(), margins.bottom()));
++}
++
++// The screen edge a layer surface is at: the one it is anchored to without being
++// anchored to the opposite one.
++inline Qt::Edge layerWindowEdge(Qt::Edges anchors)
++{
++    if (anchors.testFlag(Qt::TopEdge) != anchors.testFlag(Qt::BottomEdge))
++        return anchors.testFlag(Qt::TopEdge) ? Qt::TopEdge : Qt::BottomEdge;
++    if (anchors.testFlag(Qt::LeftEdge) != anchors.testFlag(Qt::RightEdge))
++        return anchors.testFlag(Qt::LeftEdge) ? Qt::LeftEdge : Qt::RightEdge;
++    return Qt::BottomEdge;
 +}
 +
 +// Moves a position in an area of the dock to the edge of the area that faces
@@ -401,10 +439,10 @@ index a9ff235..d6b6e59 100644
  # ---------------------------------------------------------------------------
 diff --git a/tests/panels/dock/docktests/layerwindoworigintests.cpp b/tests/panels/dock/docktests/layerwindoworigintests.cpp
 new file mode 100644
-index 0000000..4e57ce6
+index 0000000..975fad5
 --- /dev/null
 +++ b/tests/panels/dock/docktests/layerwindoworigintests.cpp
-@@ -0,0 +1,46 @@
+@@ -0,0 +1,57 @@
 +// SPDX-FileCopyrightText: 2026 UnionTech Software Technology Co., Ltd.
 +//
 +// SPDX-License-Identifier: GPL-3.0-or-later
@@ -413,6 +451,7 @@ index 0000000..4e57ce6
 +
 +#include <gtest/gtest.h>
 +
++using dock::layerWindowEdge;
 +using dock::layerWindowOrigin;
 +using dock::positionOutside;
 +
@@ -434,6 +473,16 @@ index 0000000..4e57ce6
 +{
 +    EXPECT_EQ(layerWindowOrigin(screen, {974, 50}, Qt::BottomEdge, {0, 0, 0, 10}), QPoint(2548, 1316));
 +    EXPECT_EQ(layerWindowOrigin(screen, {974, 50}, Qt::TopEdge, {0, 10, 0, 0}), QPoint(2548, 110));
++}
++
++TEST(LayerWindowEdge, FullLengthAndFloating)
++{
++    EXPECT_EQ(layerWindowEdge(horizontal | Qt::BottomEdge), Qt::BottomEdge);
++    EXPECT_EQ(layerWindowEdge(horizontal | Qt::TopEdge), Qt::TopEdge);
++    EXPECT_EQ(layerWindowEdge(vertical | Qt::LeftEdge), Qt::LeftEdge);
++    EXPECT_EQ(layerWindowEdge(vertical | Qt::RightEdge), Qt::RightEdge);
++    EXPECT_EQ(layerWindowEdge(Qt::BottomEdge), Qt::BottomEdge);
++    EXPECT_EQ(layerWindowEdge(Qt::TopEdge), Qt::TopEdge);
 +}
 +
 +TEST(PositionOutside, EdgeThatFacesTheDesktop)
