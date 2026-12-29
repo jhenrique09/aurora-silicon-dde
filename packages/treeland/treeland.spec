@@ -5,7 +5,7 @@
 
 Name:           treeland
 Version:        0.12.6
-Release:        4.20261226git%{shortcommit}%{?dist}.aurora17
+Release:        4.20261226git%{shortcommit}%{?dist}.aurora19
 Summary:        Wayland compositor for the Deepin desktop environment
 License:        (Apache-2.0 OR LGPL-3.0-only OR GPL-2.0-only OR GPL-3.0-only) AND MIT AND CC0-1.0
 URL:            https://github.com/Fedora-Remix-DDE/treeland-enhanced
@@ -42,6 +42,12 @@ Patch110:       https://raw.githubusercontent.com/jhenrique09/aurora-silicon-dde
 # aurora-silicon-dde: the tooltip of a hidden tray icon was behind the panel
 # that shows these icons
 Patch111:       https://raw.githubusercontent.com/jhenrique09/aurora-silicon-dde/refs/heads/main/packages/treeland/aurora-0012-dock-preview-show-tooltips-above-the-popups-of-the-dock.patch
+# aurora-silicon-dde: the version next to the logo of the login and lock screens
+# was above the middle of the logo
+Patch112:       https://raw.githubusercontent.com/jhenrique09/aurora-silicon-dde/refs/heads/main/packages/treeland/aurora-0013-lockscreen-center-the-version-next-to-the-logo.patch
+# aurora-silicon-dde: the login and lock screens showed the logo of Deepin and
+# "45 fedora" on a remix with a name and a logo of its own. Needs Patch112.
+Patch113:       https://raw.githubusercontent.com/jhenrique09/aurora-silicon-dde/refs/heads/main/packages/treeland/aurora-0014-lockscreen-show-the-name-and-logo-of-a-fedora-remix.patch
 # aurora-silicon-dde: night light on outputs with a color matrix but no gamma
 # LUT. Needs the CTM support of dde-wlroots 0.20.2-16.*.aurora2, which is linked
 # statically; against a dde-wlroots without it this builds but changes nothing.
@@ -269,6 +275,14 @@ popd
 #   dh_installsystemd --no-start --no-stop-on-upgrade
 
 %changelog
+* Tue Dec 29 2026 aurora-silicon-dde <noreply@invalid> - 0.12.6-4.20261226gitd8e57fe.aurora19
+- Login and lock screens: show the name, version and logo that a remix of Fedora
+  has in os-release instead of the logo of Deepin and "45 fedora".
+
+* Tue Dec 29 2026 aurora-silicon-dde <noreply@invalid> - 0.12.6-4.20261226gitd8e57fe.aurora18
+- Login and lock screens: center the version next to the logo of the
+  distribution.
+
 * Tue Dec 29 2026 aurora-silicon-dde <noreply@invalid> - 0.12.6-4.20261226gitd8e57fe.aurora17
 - Renderer: decide from the fill alone whether a rectangle is opaque, and drop
   the mark when the fill stops being opaque.

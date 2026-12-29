@@ -6,11 +6,11 @@ and how to build them.
 
 ## Aurora Silicon DDE changes
 
-Packaged as `treeland 0.12.6-4.20261226git.aurora17`. Brightness of a panel that has a backlight and no gamma LUT, with a perceptual curve; corner radius of popups shown again; the Info key; lines around a software cursor; the dock that vanished with a high window opacity; selections lost in Zed while fcitx5 runs; menus that opened on the screen next to a maximized window; a crash when an application updates a cursor that is no longer shown; night light through the color matrix of the CRTC; fingerprint on the lock screen; a mode list that changes in a running session; a transient white point.
+Packaged as `treeland 0.12.6-4.20261226git.aurora19`. Brightness of a panel that has a backlight and no gamma LUT, with a perceptual curve; corner radius of popups shown again; the Info key; lines around a software cursor; the dock that vanished with a high window opacity; selections lost in Zed while fcitx5 runs; menus that opened on the screen next to a maximized window; a crash when an application updates a cursor that is no longer shown; night light through the color matrix of the CRTC; fingerprint on the lock screen; a mode list that changes in a running session; a transient white point; the version centered next to the logo of the login and lock screens, and the name and logo of a remix of Fedora there.
 
 Build the `ddm` and `dde-wlroots` of this project first: the spec needs `ddm-devel(fingerprint-unlock)` and the `.aurora3` dde-wlroots, which is linked statically.
 
-`aurora-0002` and the rounding part of `aurora-0001` are proposed upstream as [linuxdeepin/treeland#1919](https://github.com/linuxdeepin/treeland/pull/1919), `aurora-0301` as [#1920](https://github.com/linuxdeepin/treeland/pull/1920), `aurora-0008` as [#1928](https://github.com/linuxdeepin/treeland/pull/1928), `aurora-0009` as [#1926](https://github.com/linuxdeepin/treeland/pull/1926), `aurora-0010` as [#1927](https://github.com/linuxdeepin/treeland/pull/1927). `aurora-0011` as [#1930](https://github.com/linuxdeepin/treeland/pull/1930), for the crash reported in [#1929](https://github.com/linuxdeepin/treeland/issues/1929). `aurora-0012` has not been sent upstream yet.
+`aurora-0002` and the rounding part of `aurora-0001` are proposed upstream as [linuxdeepin/treeland#1919](https://github.com/linuxdeepin/treeland/pull/1919), `aurora-0301` as [#1920](https://github.com/linuxdeepin/treeland/pull/1920), `aurora-0008` as [#1928](https://github.com/linuxdeepin/treeland/pull/1928), `aurora-0009` as [#1926](https://github.com/linuxdeepin/treeland/pull/1926), `aurora-0010` as [#1927](https://github.com/linuxdeepin/treeland/pull/1927). `aurora-0011` as [#1930](https://github.com/linuxdeepin/treeland/pull/1930), for the crash reported in [#1929](https://github.com/linuxdeepin/treeland/issues/1929). `aurora-0012`, `aurora-0013` and `aurora-0014` have not been sent upstream yet.
 
 ### Patch100: [`aurora-0001-output-apply-backlight-brightness-without-gamma-lut.patch`](aurora-0001-output-apply-backlight-brightness-without-gamma-lut.patch)
 
@@ -137,6 +137,23 @@ item as the window previews. That item was put in the layer of the dock,
 below the layer of the popups. The panel with the hidden tray icons is a
 popup, so the tooltip of an icon in it that opens over the panel, like the
 ones of the second row, was behind the panel and could not be read.
+
+### Patch112: [`aurora-0013-lockscreen-center-the-version-next-to-the-logo.patch`](aurora-0013-lockscreen-center-the-version-next-to-the-logo.patch)
+
+**lockscreen: center the version next to the logo**
+
+The login and lock screens show the logo of the distribution and its version
+in a row, in the bottom left corner. A row aligns its items at the top, and
+the text is less tall than the logo, so the version was above the middle of
+the logo.
+
+### Patch113: [`aurora-0014-lockscreen-show-the-name-and-logo-of-a-fedora-remix.patch`](aurora-0014-lockscreen-show-the-name-and-logo-of-a-fedora-remix.patch)
+
+**lockscreen: show the name and logo of a Fedora remix**
+
+On Fedora the corner of the login and lock screens shows the logo of Deepin
+and "45 fedora". A remix that carries this desktop has a name and a logo of
+its own in os-release(5), and neither reaches these screens.
 
 ### Patch201: [`aurora-0201-output-apply-color-temperature-through-color-matrix.patch`](aurora-0201-output-apply-color-temperature-through-color-matrix.patch)
 

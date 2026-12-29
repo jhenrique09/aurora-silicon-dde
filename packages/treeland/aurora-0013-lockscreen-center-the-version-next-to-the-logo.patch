@@ -1,0 +1,29 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: aurora-silicon-dde <noreply@invalid>
+Date: Tue, 29 Dec 2026 12:00:00 -0300
+Subject: [PATCH] lockscreen: center the version next to the logo
+
+The login and lock screens show the logo of the distribution and its version
+in a row, in the bottom left corner. A row aligns its items at the top, and
+the text is less tall than the logo, so the version was above the middle of
+the logo.
+
+Center the version vertically in the row.
+---
+ src/plugins/lockscreen/qml/LockView.qml | 1 +
+ 1 file changed, 1 insertion(+)
+
+diff --git a/src/plugins/lockscreen/qml/LockView.qml b/src/plugins/lockscreen/qml/LockView.qml
+index 67ec177..e12de7a 100644
+--- a/src/plugins/lockscreen/qml/LockView.qml
++++ b/src/plugins/lockscreen/qml/LockView.qml
+@@ -145,6 +145,7 @@ FocusScope {
+         }
+ 
+         Text {
++            anchors.verticalCenter: parent.verticalCenter
+             text: logoProvider.version
+             font: D.DTK.fontManager.t6
+             color: Qt.rgba(1, 1, 1, 153 / 255)
+-- 
+2.52.0
