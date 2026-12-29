@@ -15,17 +15,23 @@ Wayland; nothing changes on X11.
 The plugins are clients of the dock and do not see the screens, so add
 desktopGeometry to org.deepin.ds.Dock. A plugin needs it to convert the
 position to the X screen of XWayland.
+
+Add trayWindowPosition too. A tray application places its window next to
+the position it gets for the click, and the dock and its popups are above
+normal windows, so they covered the part of the window that reached them.
+The method moves the position to the edge that faces the desktop, of the
+dock or of the popup with the hidden icons.
 ---
- panels/dock/CMakeLists.txt                    |  1 +
- panels/dock/api/dbus/org.deepin.ds.dock.xml   |  3 ++
- panels/dock/dockpanel.cpp                     | 50 +++++++++++++++++++
- panels/dock/dockpanel.h                       | 14 ++++++
- panels/dock/layerwindoworigin.h               | 37 ++++++++++++++
- panels/dock/pluginmanagerextension.cpp        |  7 +++
- .../ActionLegacyTrayPluginDelegate.qml        |  6 ++-
- tests/panels/dock/docktests/CMakeLists.txt    | 19 +++++++
- .../dock/docktests/layerwindoworigintests.cpp | 29 +++++++++++
- 9 files changed, 164 insertions(+), 2 deletions(-)
+ panels/dock/CMakeLists.txt                         |  1 +
+ panels/dock/api/dbus/org.deepin.ds.dock.xml        |  9 +++
+ panels/dock/dockpanel.cpp                          | 88 ++++++++++++++++++++++
+ panels/dock/dockpanel.h                            | 19 +++++
+ panels/dock/layerwindoworigin.h                    | 57 ++++++++++++++
+ panels/dock/pluginmanagerextension.cpp             |  7 ++
+ .../package/ActionLegacyTrayPluginDelegate.qml     |  6 +-
+ tests/panels/dock/docktests/CMakeLists.txt         | 19 +++++
+ .../dock/docktests/layerwindoworigintests.cpp      | 46 +++++++++++
+ 9 files changed, 250 insertions(+), 2 deletions(-)
  create mode 100644 panels/dock/layerwindoworigin.h
  create mode 100644 tests/panels/dock/docktests/layerwindoworigintests.cpp
 
@@ -42,10 +48,10 @@ index 4d58b0e..7df6e15 100644
      docksettings.h
      dockhelper.h
 diff --git a/panels/dock/api/dbus/org.deepin.ds.dock.xml b/panels/dock/api/dbus/org.deepin.ds.dock.xml
-index b698236..fd30152 100644
+index b698236..2395c8c 100644
 --- a/panels/dock/api/dbus/org.deepin.ds.dock.xml
 +++ b/panels/dock/api/dbus/org.deepin.ds.dock.xml
-@@ -5,6 +5,9 @@
+@@ -5,9 +5,18 @@
          <property access="read" type="(iiii)" name="geometry">
              <annotation name="org.qtproject.QtDBus.QtTypeName" value="QRect"/>
          </property>
@@ -55,8 +61,17 @@ index b698236..fd30152 100644
          <property access="readwrite" type="i" name="position"/>
          <property access="readwrite" type="b" name="showInPrimary"/>
          <method name="callShow"/>
+         <method name="ReloadPlugins"/>
++        <method name="trayWindowPosition">
++            <arg name="x" type="i" direction="in"/>
++            <arg name="y" type="i" direction="in"/>
++            <arg name="position" type="(ii)" direction="out"/>
++            <annotation name="org.qtproject.QtDBus.QtTypeName.Out0" value="QPoint"/>
++        </method>
+     </interface>
+ </node>
 diff --git a/panels/dock/dockpanel.cpp b/panels/dock/dockpanel.cpp
-index 456356b..e4af0c0 100644
+index 456356b..59304e7 100644
 --- a/panels/dock/dockpanel.cpp
 +++ b/panels/dock/dockpanel.cpp
 @@ -6,6 +6,8 @@
@@ -144,8 +159,53 @@ index 456356b..e4af0c0 100644
      Q_EMIT frontendWindowRectChanged(m_frontendWindowRect);
      Q_EMIT geometryChanged(geometry());
  }
+@@ -464,6 +514,44 @@ void DockPanel::ReloadPlugins()
+ // TODO: implement this function
+ }
+ 
++QPoint DockPanel::trayWindowPosition(int x, int y)
++{
++    const QPoint pos(x, y);
++    const auto belongsToDock = [this](const QWindow *win) {
++        for (win = win->transientParent(); win; win = win->transientParent()) {
++            if (win == window())
++                return true;
++        }
++        return false;
++    };
++
++    QRect area = window()->geometry();
++    const auto windows = qApp->topLevelWindows();
++    for (const auto *win : windows) {
++        if (win->isVisible() && win->type() == Qt::Popup && belongsToDock(win)
++            && win->geometry().translated(m_windowOffset).contains(pos)) {
++            area = win->geometry();
++            break;
++        }
++    }
++
++    Qt::Edge edge = Qt::BottomEdge;
++    switch (position()) {
++    case Top:
++        edge = Qt::TopEdge;
++        break;
++    case Right:
++        edge = Qt::RightEdge;
++        break;
++    case Bottom:
++        break;
++    case Left:
++        edge = Qt::LeftEdge;
++        break;
++    }
++    return positionOutside(area.translated(m_windowOffset), pos, edge);
++}
++
+ void DockPanel::callShow()
+ {
+ // TODO: implement this function
 diff --git a/panels/dock/dockpanel.h b/panels/dock/dockpanel.h
-index 7a54e83..9f9bce5 100644
+index 7a54e83..5096bec 100644
 --- a/panels/dock/dockpanel.h
 +++ b/panels/dock/dockpanel.h
 @@ -19,9 +19,17 @@ class DockPanel : public DS_NAMESPACE::DPanel, public QDBusContext
@@ -166,8 +226,15 @@ index 7a54e83..9f9bce5 100644
      Q_PROPERTY(bool compositorReady READ compositorReady WRITE setCompositorReady NOTIFY compositorReadyChanged FINAL)
  
      Q_PROPERTY(HideState hideState READ hideState WRITE setHideState NOTIFY hideStateChanged FINAL)
-@@ -59,10 +67,12 @@ public:
+@@ -57,12 +65,19 @@ public:
+ 
+     void ReloadPlugins();
      void callShow();
++    // Where a window that a tray item opens for a click at (x, y) should start:
++    // at the edge of the dock, or of the dock popup the item is in, that faces
++    // the desktop. The dock and its popups are above normal windows and would
++    // cover a window that starts at the click itself.
++    QPoint trayWindowPosition(int x, int y);
  
      QRect geometry();
 +    QRect desktopGeometry() const;
@@ -179,7 +246,7 @@ index 7a54e83..9f9bce5 100644
  
      HideState hideState();
  
-@@ -140,6 +150,7 @@ protected:
+@@ -140,6 +155,7 @@ protected:
  
  private Q_SLOTS:
      void onWindowGeometryChanged();
@@ -187,7 +254,7 @@ index 7a54e83..9f9bce5 100644
      void launcherVisibleChanged(bool visible);
      void updateDockScreen();
      void onPrimaryScreenChanged();
-@@ -149,6 +160,7 @@ private Q_SLOTS:
+@@ -149,6 +165,7 @@ private Q_SLOTS:
  Q_SIGNALS:
      void geometryChanged(QRect geometry);
      void frontendWindowRectChanged(QRect frontendWindowRect);
@@ -195,7 +262,7 @@ index 7a54e83..9f9bce5 100644
      void hideStateChanged(HideState state);
      void colorThemeChanged(ColorTheme theme);
      void compositorReadyChanged();
-@@ -195,6 +207,8 @@ private:
+@@ -195,6 +212,8 @@ private:
      bool m_contextDragging;
      bool m_isResizing;
      QRect m_frontendWindowRect;
@@ -206,10 +273,10 @@ index 7a54e83..9f9bce5 100644
  }
 diff --git a/panels/dock/layerwindoworigin.h b/panels/dock/layerwindoworigin.h
 new file mode 100644
-index 0000000..4bf84f5
+index 0000000..d5dfad8
 --- /dev/null
 +++ b/panels/dock/layerwindoworigin.h
-@@ -0,0 +1,37 @@
+@@ -0,0 +1,57 @@
 +// SPDX-FileCopyrightText: 2026 UnionTech Software Technology Co., Ltd.
 +//
 +// SPDX-License-Identifier: GPL-3.0-or-later
@@ -244,6 +311,26 @@ index 0000000..4bf84f5
 +                  place(screen.y(), screen.height(), window.height(),
 +                        anchors.testFlag(Qt::TopEdge), anchors.testFlag(Qt::BottomEdge),
 +                        margins.top(), margins.bottom()));
++}
++
++// Moves a position in an area of the dock to the edge of the area that faces
++// the desktop. A position that is not in the area is returned as it is.
++inline QPoint positionOutside(const QRect &area, const QPoint &pos, Qt::Edge dockEdge)
++{
++    if (!area.contains(pos))
++        return pos;
++
++    switch (dockEdge) {
++    case Qt::TopEdge:
++        return QPoint(pos.x(), area.y() + area.height());
++    case Qt::RightEdge:
++        return QPoint(area.x(), pos.y());
++    case Qt::BottomEdge:
++        return QPoint(pos.x(), area.y());
++    case Qt::LeftEdge:
++        return QPoint(area.x() + area.width(), pos.y());
++    }
++    return pos;
 +}
 +
 +}
@@ -314,10 +401,10 @@ index a9ff235..d6b6e59 100644
  # ---------------------------------------------------------------------------
 diff --git a/tests/panels/dock/docktests/layerwindoworigintests.cpp b/tests/panels/dock/docktests/layerwindoworigintests.cpp
 new file mode 100644
-index 0000000..56a17a5
+index 0000000..4e57ce6
 --- /dev/null
 +++ b/tests/panels/dock/docktests/layerwindoworigintests.cpp
-@@ -0,0 +1,29 @@
+@@ -0,0 +1,46 @@
 +// SPDX-FileCopyrightText: 2026 UnionTech Software Technology Co., Ltd.
 +//
 +// SPDX-License-Identifier: GPL-3.0-or-later
@@ -327,6 +414,7 @@ index 0000000..56a17a5
 +#include <gtest/gtest.h>
 +
 +using dock::layerWindowOrigin;
++using dock::positionOutside;
 +
 +namespace {
 +const QRect screen(2048, 100, 1974, 1276);
@@ -346,4 +434,20 @@ index 0000000..56a17a5
 +{
 +    EXPECT_EQ(layerWindowOrigin(screen, {974, 50}, Qt::BottomEdge, {0, 0, 0, 10}), QPoint(2548, 1316));
 +    EXPECT_EQ(layerWindowOrigin(screen, {974, 50}, Qt::TopEdge, {0, 10, 0, 0}), QPoint(2548, 110));
++}
++
++TEST(PositionOutside, EdgeThatFacesTheDesktop)
++{
++    const QRect area(100, 200, 80, 40);
++    const QPoint click(120, 215);
++    EXPECT_EQ(positionOutside(area, click, Qt::BottomEdge), QPoint(120, 200));
++    EXPECT_EQ(positionOutside(area, click, Qt::TopEdge), QPoint(120, 240));
++    EXPECT_EQ(positionOutside(area, click, Qt::LeftEdge), QPoint(180, 215));
++    EXPECT_EQ(positionOutside(area, click, Qt::RightEdge), QPoint(100, 215));
++}
++
++TEST(PositionOutside, OtherPositionsAreKept)
++{
++    EXPECT_EQ(positionOutside({100, 200, 80, 40}, {99, 215}, Qt::BottomEdge), QPoint(99, 215));
++    EXPECT_EQ(positionOutside({}, {10, 10}, Qt::BottomEdge), QPoint(10, 10));
 +}

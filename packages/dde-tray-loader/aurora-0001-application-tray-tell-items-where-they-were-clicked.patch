@@ -13,16 +13,21 @@ Send the position of the click, from the position the dock reports for the
 item. In a Wayland session it is converted to the X screen of XWayland,
 because only X11 clients can place their windows.
 
+In a Wayland session the position is moved out of the dock, or out of the
+popup with the hidden icons, which would cover the window otherwise. The
+position is only a hint about where to show a window. A dock without the
+trayWindowPosition method gets the position of the click as it is.
+
 This needs the desktopGeometry property of the dock. Without it the
 position stays (0, 0).
 ---
- plugins/application-tray/CMakeLists.txt       |  1 +
- plugins/application-tray/activationposition.h | 26 ++++++++++
- .../application-tray/sniprotocolhandler.cpp   | 49 +++++++++++++++++--
- plugins/application-tray/sniprotocolhandler.h |  1 +
- tests/CMakeLists.txt                          |  5 ++
- tests/activationposition.cpp                  | 38 ++++++++++++++
- 6 files changed, 116 insertions(+), 4 deletions(-)
+ plugins/application-tray/CMakeLists.txt         |  1 +
+ plugins/application-tray/activationposition.h   | 26 +++++++++++
+ plugins/application-tray/sniprotocolhandler.cpp | 60 +++++++++++++++++++++++--
+ plugins/application-tray/sniprotocolhandler.h   |  1 +
+ tests/CMakeLists.txt                            |  5 +++
+ tests/activationposition.cpp                    | 38 ++++++++++++++++
+ 6 files changed, 127 insertions(+), 4 deletions(-)
  create mode 100644 plugins/application-tray/activationposition.h
  create mode 100644 tests/activationposition.cpp
 
@@ -71,7 +76,7 @@ index 0000000..eff1d5a
 +
 +}
 diff --git a/plugins/application-tray/sniprotocolhandler.cpp b/plugins/application-tray/sniprotocolhandler.cpp
-index 6c2fb7a..2029bce 100644
+index 6c2fb7a..09b7775 100644
 --- a/plugins/application-tray/sniprotocolhandler.cpp
 +++ b/plugins/application-tray/sniprotocolhandler.cpp
 @@ -3,6 +3,7 @@
@@ -92,7 +97,7 @@ index 6c2fb7a..2029bce 100644
  #include <QMouseEvent>
  #include <QWindow>
  #include <QThreadPool>
-@@ -323,12 +327,48 @@ bool SniTrayProtocolHandler::enabled() const
+@@ -323,12 +327,59 @@ bool SniTrayProtocolHandler::enabled() const
      return m_sniInter->isValid();
  }
  
@@ -106,6 +111,17 @@ index 6c2fb7a..2029bce 100644
 +    message << QStringLiteral("org.deepin.dde.Dock1") << QStringLiteral("desktopGeometry");
 +    const QDBusReply<QDBusVariant> reply = QDBusConnection::sessionBus().call(message, QDBus::Block, 200);
 +    return reply.isValid() ? qdbus_cast<QRect>(reply.value().variant()) : QRect();
++}
++
++// Where a window that an item opens for a click at pos should start, so that the
++// dock and its popups do not cover it. It is pos if the dock cannot tell.
++static QPoint windowPosition(const QPoint &pos)
++{
++    auto message = QDBusMessage::createMethodCall(QStringLiteral("org.deepin.ds.Dock"), QStringLiteral("/org/deepin/ds/Dock"),
++                                                  QStringLiteral("org.deepin.dde.Dock1"), QStringLiteral("trayWindowPosition"));
++    message << pos.x() << pos.y();
++    const QDBusReply<QPoint> reply = QDBusConnection::sessionBus().call(message, QDBus::Block, 200);
++    return reply.isValid() ? reply.value() : pos;
 +}
 +
 +// The position to report to the item for a click at pos in our window. Items use
@@ -128,7 +144,7 @@ index 6c2fb7a..2029bce 100644
 +    if (!UTIL->isXAvaliable())
 +        return {};
 +
-+    return desktopToX11(origin + pos, desktopGeometry(), UTIL->getX11WindowGeometry(UTIL->getRootWindow()).size());
++    return desktopToX11(windowPosition(origin + pos), desktopGeometry(), UTIL->getX11WindowGeometry(UTIL->getRootWindow()).size());
 +}
 +
  bool SniTrayProtocolHandler::eventFilter(QObject *watched, QEvent *event)
@@ -141,7 +157,7 @@ index 6c2fb7a..2029bce 100644
                  auto *activation = new XdgActivation(this);
                  if (activation->isActive()) {
                      auto *win = window()->windowHandle();
-@@ -338,21 +378,22 @@ bool SniTrayProtocolHandler::eventFilter(QObject *watched, QEvent *event)
+@@ -338,21 +389,22 @@ bool SniTrayProtocolHandler::eventFilter(QObject *watched, QEvent *event)
                      }
  
                      auto sniInter = m_sniInter;

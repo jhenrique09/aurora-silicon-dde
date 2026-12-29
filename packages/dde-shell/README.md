@@ -6,7 +6,7 @@ and how to build them.
 
 ## Aurora Silicon DDE changes
 
-Packaged as `dde-shell 6.3.2-3.aurora1`. The dock tells tray plugins where their icons are in a Treeland session. `dde-tray-loader` of this project uses it.
+Packaged as `dde-shell 6.3.2-3.aurora2`. The dock tells tray plugins where their icons are in a Treeland session. `dde-tray-loader` of this project uses it.
 
 ### Patch100: [`aurora-0001-dock-report-where-tray-icons-are-on-wayland.patch`](aurora-0001-dock-report-where-tray-icons-are-on-wayland.patch)
 

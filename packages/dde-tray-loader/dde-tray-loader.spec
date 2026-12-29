@@ -5,7 +5,7 @@
 
 Name:           dde-tray-loader
 Version:        6.3.2
-Release:        2%{?dist}.aurora1
+Release:        2%{?dist}.aurora2
 Summary:        Tray plugin loader and dock plugins for DDE
 License:        LGPL-3.0-or-later
 URL:            https://github.com/linuxdeepin/dde-tray-loader
